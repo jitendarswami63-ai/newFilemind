@@ -68,7 +68,7 @@ export async function GET() {
   } catch (err: unknown) {
     console.error('[Profile API GET Error]:', err)
     return NextResponse.json(
-      { error: err instanceof Error ? err.message : 'Failed to fetch profile' },
+      { error: 'Failed to fetch profile' },
       { status: 500 }
     )
   }
@@ -165,7 +165,7 @@ export async function POST(req: Request) {
   } catch (err: unknown) {
     console.error('[Profile API POST Error]:', err)
     return NextResponse.json(
-      { error: err instanceof Error ? err.message : 'Failed to save profile' },
+      { error: 'Failed to save profile' },
       { status: 500 }
     )
   }

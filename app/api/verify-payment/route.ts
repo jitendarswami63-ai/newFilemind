@@ -255,7 +255,7 @@ export async function POST(req: Request) {
   } catch (error: unknown) {
     console.error('[Razorpay Verify Error]:', error)
     return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Payment signature verification error' },
+      { error: 'Payment signature verification error' },
       { status: 500 }
     )
   }

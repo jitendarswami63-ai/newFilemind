@@ -61,8 +61,10 @@ export async function listAdminAuditLogs(filter: AuditLogsFilter = {}) {
     }
 
     if (filter.search) {
-      const s = filter.search.trim()
-      query = query.or(`admin_email.ilike.%${s}%,target_email.ilike.%${s}%,action_type.ilike.%${s}%,reason.ilike.%${s}%`)
+      const s = filter.search.replace(/[,()\\"]/g, ' ').trim()
+      if (s) {
+        query = query.or(`admin_email.ilike.%${s}%,target_email.ilike.%${s}%,action_type.ilike.%${s}%,reason.ilike.%${s}%`)
+      }
     }
 
     const { data, error, count } = await query

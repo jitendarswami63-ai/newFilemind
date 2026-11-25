@@ -12,8 +12,9 @@ export async function GET() {
       },
     })
   } catch (error: unknown) {
+    console.error('[Plans API GET Error]:', error)
     return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Failed to fetch active plans' },
+      { error: 'Failed to fetch active plans' },
       { status: 500 }
     )
   }

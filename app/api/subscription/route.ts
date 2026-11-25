@@ -64,8 +64,9 @@ export async function GET() {
 
     return response
   } catch (error: unknown) {
+    console.error('[Subscription API GET Error]:', error)
     return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Error checking subscription status' },
+      { error: 'Error checking subscription status' },
       { status: 500 }
     )
   }
@@ -152,8 +153,9 @@ export async function POST(req: Request) {
 
     return NextResponse.json({ error: 'Unknown action' }, { status: 400 })
   } catch (error: unknown) {
+    console.error('[Subscription API POST Error]:', error)
     return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Failed to update subscription' },
+      { error: 'Failed to update subscription' },
       { status: 500 }
     )
   }

@@ -19,11 +19,14 @@ CREATE TABLE IF NOT EXISTS public.document_shares (
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 
--- Ensure set_updated_at function exists
+-- Ensure set_updated_at function exists with hardened search_path
 CREATE OR REPLACE FUNCTION public.set_updated_at()
-RETURNS trigger LANGUAGE plpgsql AS $$
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = ''
+AS $$
 BEGIN
-  NEW.updated_at = now();
+  NEW.updated_at = pg_catalog.now();
   RETURN NEW;
 END;
 $$;

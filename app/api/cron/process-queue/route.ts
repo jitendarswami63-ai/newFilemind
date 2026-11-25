@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server'
+import crypto from 'node:crypto'
 import { getServiceRoleClient } from '@/lib/ai/service-role-worker'
 import { processUniversalFile } from '@/lib/files/processing-engine'
 
@@ -29,9 +30,15 @@ async function handleCronWorker(request: Request) {
   }
 
   const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice(7).trim() : null
-  const providedSecret = bearerToken || cronSecretHeader
+  const providedSecret = bearerToken || cronSecretHeader || ''
 
-  if (providedSecret !== configuredCronSecret) {
+  const expectedBuf = Buffer.from(configuredCronSecret, 'utf8')
+  const providedBuf = Buffer.from(providedSecret, 'utf8')
+  const isAuthorized =
+    expectedBuf.length === providedBuf.length &&
+    crypto.timingSafeEqual(expectedBuf, providedBuf)
+
+  if (!isAuthorized) {
     return NextResponse.json(
       { error: 'Unauthorized: valid CRON_SECRET required' },
       { status: 401 }
