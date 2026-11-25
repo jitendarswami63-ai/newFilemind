@@ -87,7 +87,24 @@ CREATE TABLE IF NOT EXISTS public.website_content (
 
 ALTER TABLE public.website_content ENABLE ROW LEVEL SECURITY;
 
--- Allow public read access to published content
+-- Column-restricted public read: anon/authenticated can ONLY read published columns,
+-- never draft_content, updated_by, or updated_at.
+DROP POLICY IF EXISTS "website_content_public_read" ON public.website_content;
 CREATE POLICY "website_content_public_read" ON public.website_content
   FOR SELECT
   USING (true);
+
+REVOKE ALL ON public.website_content FROM PUBLIC, anon, authenticated;
+GRANT SELECT (id, published_content, published_at) ON public.website_content TO anon, authenticated;
+GRANT ALL ON public.website_content TO service_role;
+
+CREATE OR REPLACE VIEW public.published_website_content
+WITH (security_invoker = true) AS
+SELECT
+  id,
+  published_content,
+  published_at
+FROM public.website_content;
+
+REVOKE ALL ON public.published_website_content FROM PUBLIC;
+GRANT SELECT ON public.published_website_content TO anon, authenticated, service_role;

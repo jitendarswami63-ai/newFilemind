@@ -1,8 +1,40 @@
+import 'server-only'
 import { getAdminClient } from './data'
 import { logAdminAction } from './audit'
 import { CMSData, DEFAULT_CMS_DATA } from './types'
 
 export { type CMSData, DEFAULT_CMS_DATA }
+
+export async function getPublishedCMSSection(sectionId = 'global'): Promise<{
+  published: CMSData
+  publishedAt: string | null
+}> {
+  try {
+    const supabase = getAdminClient()
+    const { data, error } = await supabase
+      .from('website_content')
+      .select('id, published_content, published_at')
+      .eq('id', sectionId)
+      .maybeSingle()
+
+    if (error || !data) {
+      return {
+        published: DEFAULT_CMS_DATA,
+        publishedAt: null,
+      }
+    }
+
+    return {
+      published: { ...DEFAULT_CMS_DATA, ...(data.published_content || {}) },
+      publishedAt: data.published_at || null,
+    }
+  } catch {
+    return {
+      published: DEFAULT_CMS_DATA,
+      publishedAt: null,
+    }
+  }
+}
 
 export async function getCMSSection(sectionId = 'global'): Promise<{
   draft: CMSData
