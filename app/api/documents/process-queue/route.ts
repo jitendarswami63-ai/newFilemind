@@ -31,8 +31,8 @@ export async function POST(request: Request) {
 
   const entitlements = await getServerUserEntitlements(user.id, user.user_metadata, false)
   const byokApiKey =
-    typeof user.user_metadata?.byok_gemini_key === 'string' && user.user_metadata.byok_gemini_key.trim()
-      ? user.user_metadata.byok_gemini_key.trim()
+    typeof user.app_metadata?.byok_gemini_key === 'string' && user.app_metadata.byok_gemini_key.trim()
+      ? user.app_metadata.byok_gemini_key.trim()
       : undefined
 
   let body: { documentId?: string } = {}

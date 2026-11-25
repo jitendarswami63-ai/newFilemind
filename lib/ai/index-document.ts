@@ -102,7 +102,7 @@ export async function indexDocument(documentId: string, apiKeyOverride?: string)
       try {
         const adminClient = getServiceRoleClient()
         const { data: ownerData } = await adminClient.auth.admin.getUserById(authoritativeUserId)
-        const ownerByok = ownerData?.user?.user_metadata?.byok_gemini_key
+        const ownerByok = ownerData?.user?.app_metadata?.byok_gemini_key
         if (typeof ownerByok === 'string' && ownerByok.trim()) {
           effectiveApiKey = ownerByok.trim()
         }

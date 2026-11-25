@@ -177,23 +177,54 @@ export function formatBytes(bytes: number): string {
   return `${formatted} ${sizes[i]}`
 }
 
+export interface PlanUserMetadataContainer {
+  id?: string
+  email?: string | null
+  app_metadata?: Record<string, unknown> | null
+  user_metadata?: Record<string, unknown> | null
+}
+
+/**
+ * Authoritative client/server tier resolver.
+ * SECURITY INVARIANT: Never trust client-writable `user_metadata` for entitlements.
+ * Only read server-controlled `app_metadata` (which only `service_role` can mutate).
+ */
 export function getUserPlanTier(
-  user?: { user_metadata?: Record<string, unknown> | null } | null
+  user?: PlanUserMetadataContainer | null
 ): PlanTier {
   if (!user) return 'free'
-  const meta = (user.user_metadata || {}) as Record<string, unknown>
-  const manualGrant = meta.manual_grant as { expires_at?: string } | undefined
+  const appMeta = (user.app_metadata || {}) as Record<string, unknown>
+  if (Object.keys(appMeta).length === 0) return 'free'
 
-  if (manualGrant?.expires_at) {
-    const expires = new Date(manualGrant.expires_at).getTime()
-    if (!Number.isNaN(expires) && expires < Date.now()) {
+  const manualGrant = appMeta.manual_grant as { tier?: string; expires_at?: string | null } | undefined
+  if (manualGrant && typeof manualGrant === 'object') {
+    if (manualGrant.expires_at) {
+      const expires = new Date(manualGrant.expires_at).getTime()
+      if (!Number.isNaN(expires) && expires <= Date.now()) {
+        // Manual grant expired — check if an active non-expired paid subscription remains
+        const paidTier = String(appMeta.paid_tier || '').toLowerCase()
+        const paidRenewal = typeof appMeta.paid_renewal_date === 'string' ? new Date(appMeta.paid_renewal_date).getTime() : NaN
+        if ((paidTier === 'elite' || paidTier === 'pro') && !Number.isNaN(paidRenewal) && paidRenewal > Date.now()) {
+          return paidTier as PlanTier
+        }
+        return 'free'
+      }
+    }
+    const mgTier = String(manualGrant.tier || '').toLowerCase()
+    if (mgTier === 'elite') return 'elite'
+    if (mgTier === 'pro') return 'pro'
+  }
+
+  if (typeof appMeta.plan_renewal_date === 'string' && appMeta.plan_renewal_date.trim()) {
+    const renewal = new Date(appMeta.plan_renewal_date).getTime()
+    if (!Number.isNaN(renewal) && renewal <= Date.now()) {
       return 'free'
     }
   }
 
-  const rawTier = String(meta.tier || meta.plan_tier || meta.plan || meta.subscription || '').toLowerCase()
+  const rawTier = String(appMeta.tier || appMeta.plan_tier || appMeta.plan || appMeta.subscription || '').toLowerCase()
   if (rawTier === 'elite') return 'elite'
-  if (rawTier === 'pro' || meta.is_pro === true) return 'pro'
+  if (rawTier === 'pro' || appMeta.is_pro === true) return 'pro'
   return 'free'
 }
 
@@ -228,27 +259,27 @@ export interface UserEntitlements {
 }
 
 export function calculateUserEntitlements(
-  user?: { user_metadata?: Record<string, unknown> | null } | null,
+  user?: PlanUserMetadataContainer | null,
   usedStorageBytes: number = 0,
   planConfigs: Record<PlanTier, PlanConfig> = PLAN_CONFIGS
 ): UserEntitlements {
   const tier = getUserPlanTier(user)
   const plan = planConfigs[tier] || PLAN_CONFIGS[tier]
-  const meta = (user?.user_metadata || {}) as Record<string, unknown>
+  const appMeta = (user?.app_metadata || {}) as Record<string, unknown>
 
-  const additionalStorageBytes = Number(meta.additional_storage_bytes) || 0
+  const additionalStorageBytes = Math.max(0, Number(appMeta.additional_storage_bytes) || 0)
   const totalStorageBytes = plan.includedStorageBytes + additionalStorageBytes
 
   const usedBytes = Math.max(0, usedStorageBytes)
   const availableStorageBytes = Math.max(0, totalStorageBytes - usedBytes)
   const usagePercent = totalStorageBytes > 0 ? Math.min(100, Math.round((usedBytes / totalStorageBytes) * 100)) : 0
 
-  const hasByok = Boolean(meta.byok_gemini_key)
+  const hasByok = Boolean(appMeta.byok_configured || appMeta.byok_gemini_key)
   const effectiveAiEnabled = plan.hasAiFeatures || hasByok
 
   const currentMonthKey = new Date().toISOString().slice(0, 7)
-  const aiUsageMeta = (meta.ai_usage as { month?: string; count?: number } | undefined) || {}
-  const usedAiCount = aiUsageMeta.month === currentMonthKey ? Number(aiUsageMeta.count) || 0 : 0
+  const aiUsageMeta = (appMeta.ai_usage as { month?: string; count?: number } | undefined) || {}
+  const usedAiCount = aiUsageMeta.month === currentMonthKey ? Math.max(0, Number(aiUsageMeta.count) || 0) : 0
   const monthlyAiAllowance = plan.monthlyAiAllowance
   const remainingAiCount = hasByok ? 999999 : Math.max(0, monthlyAiAllowance - usedAiCount)
   const aiUsagePercent = monthlyAiAllowance > 0 ? Math.min(100, Math.round((usedAiCount / monthlyAiAllowance) * 100)) : 0
@@ -279,8 +310,8 @@ export function calculateUserEntitlements(
     maxBatchFiles: plan.maxBatchFiles,
     maxFileSizeBytes: plan.maxFileSizeBytes,
     maxFileSizeMB: plan.maxFileSizeMB,
-    renewalDate: typeof meta.plan_renewal_date === 'string' ? meta.plan_renewal_date : null,
-    activatedAt: typeof meta.plan_activated_at === 'string' ? meta.plan_activated_at : null,
+    renewalDate: typeof appMeta.plan_renewal_date === 'string' ? appMeta.plan_renewal_date : null,
+    activatedAt: typeof appMeta.plan_activated_at === 'string' ? appMeta.plan_activated_at : null,
   }
 }
 

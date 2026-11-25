@@ -35,6 +35,7 @@ interface SubscriptionSettingsProps {
   initialUser?: {
     id?: string
     email?: string
+    app_metadata?: Record<string, unknown> | null
     user_metadata?: Record<string, unknown> | null
   } | null
 }
@@ -46,7 +47,9 @@ export function SubscriptionSettings({ initialUser }: SubscriptionSettingsProps)
   const [byokSaving, setByokSaving] = useState(false)
   const [byokSuccess, setByokSuccess] = useState<string | null>(null)
   const [byokError, setByokError] = useState<string | null>(null)
-  const [hasByok, setHasByok] = useState(Boolean(initialUser?.user_metadata?.byok_gemini_key))
+  const [hasByok, setHasByok] = useState(
+    Boolean(initialUser?.app_metadata?.byok_configured || initialUser?.app_metadata?.byok_gemini_key)
+  )
 
   const [downgrading, setDowngrading] = useState(false)
   const [downgradeMsg, setDowngradeMsg] = useState<string | null>(null)
@@ -72,11 +75,16 @@ export function SubscriptionSettings({ initialUser }: SubscriptionSettingsProps)
       })
     : null
 
-  const billingHistory = Array.isArray(initialUser?.user_metadata?.billing_history)
-    ? (initialUser.user_metadata.billing_history as PaymentItem[])
+  const billingHistory = Array.isArray(initialUser?.app_metadata?.billing_history)
+    ? (initialUser.app_metadata.billing_history as PaymentItem[])
     : []
 
   const [historyList, setHistoryList] = useState<PaymentItem[]>(billingHistory)
+  const [purchasedPacks, setPurchasedPacks] = useState<Array<{ packName?: string; storageBytes?: number }>>(
+    Array.isArray(initialUser?.app_metadata?.purchased_storage_packs)
+      ? (initialUser.app_metadata.purchased_storage_packs as Array<{ packName?: string; storageBytes?: number }>)
+      : []
+  )
   const [selectedPayment, setSelectedPayment] = useState<PaymentItem | null>(null)
   const [livePlans, setLivePlans] = useState(PLAN_CONFIGS)
   const [livePacks, setLivePacks] = useState(STORAGE_PACKS)
@@ -92,8 +100,8 @@ export function SubscriptionSettings({ initialUser }: SubscriptionSettingsProps)
   }, [])
 
   useEffect(() => {
-    if (Array.isArray(initialUser?.user_metadata?.billing_history)) {
-      const nextHistory = initialUser.user_metadata.billing_history as PaymentItem[]
+    if (Array.isArray(initialUser?.app_metadata?.billing_history)) {
+      const nextHistory = initialUser.app_metadata.billing_history as PaymentItem[]
       const timer = setTimeout(() => setHistoryList(nextHistory), 0)
       return () => clearTimeout(timer)
     }
@@ -103,16 +111,20 @@ export function SubscriptionSettings({ initialUser }: SubscriptionSettingsProps)
     fetch('/api/subscription')
       .then((res) => res.json())
       .then((data) => {
-        if (data?.success && Array.isArray(data?.billing_history) && data.billing_history.length > 0) {
-          setHistoryList(data.billing_history)
+        if (data?.success) {
+          if (Array.isArray(data?.billing_history) && data.billing_history.length > 0) {
+            setHistoryList(data.billing_history)
+          }
+          if (Array.isArray(data?.purchased_storage_packs)) {
+            setPurchasedPacks(data.purchased_storage_packs)
+          }
+          if (typeof data?.byok_configured === 'boolean') {
+            setHasByok(data.byok_configured)
+          }
         }
       })
       .catch(() => {})
   }, [])
-
-  const purchasedPacks = Array.isArray(initialUser?.user_metadata?.purchased_storage_packs)
-    ? (initialUser.user_metadata.purchased_storage_packs as Array<{ packName?: string; storageBytes?: number }>)
-    : []
 
   const handleSaveByok = async () => {
     if (!byokKey.trim() || byokKey.trim().length < 10) {

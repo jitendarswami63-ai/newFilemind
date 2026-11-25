@@ -15,18 +15,18 @@ import { checkIsAdminClient } from '@/lib/admin/admin-client'
 
 const emptySubscribe = () => () => {}
 
-export function MobileNav({ user }: { user: { email?: string; user_metadata?: Record<string, unknown> } | null }) {
+export function MobileNav({ user }: { user: { email?: string; app_metadata?: Record<string, unknown>; user_metadata?: Record<string, unknown> } | null }) {
   const [open, setOpen] = useState(false)
   const mounted = useSyncExternalStore(emptySubscribe, () => true, () => false)
   const pathname = usePathname()
   const [prevPathname, setPrevPathname] = useState(pathname)
   const router = useRouter()
   const supabase = createClient()
-  const { isPro, isElite, tier } = useUserPlan(user)
+  const { isPro, isElite, tier, entitlements } = useUserPlan(user)
   const { openUpgradeModal } = useUpgradeModal()
   const [isAdmin, setIsAdmin] = useState(false)
 
-  const hasByok = Boolean(user?.user_metadata?.byok_gemini_key)
+  const hasByok = Boolean(entitlements?.byokConfigured || user?.app_metadata?.byok_configured || user?.app_metadata?.byok_gemini_key)
 
   useEffect(() => {
     if (!user?.email) return

@@ -4,10 +4,11 @@ import {
   getServerUserEntitlements,
   getServerUserTier,
   downgradeUserToFree,
+  getAuthoritativeBillingContext,
+  getSubscriptionAdminClient,
 } from '@/lib/subscription/plan-server'
 import { PLAN_CONFIGS } from '@/lib/subscription/plans'
 import { isSameOrigin } from '@/lib/validation/origin'
-import { createClient as createSupabaseAdminClient } from '@supabase/supabase-js'
 
 export const dynamic = 'force-dynamic'
 export const revalidate = 0
@@ -35,9 +36,11 @@ export async function GET() {
       return response
     }
 
-    const tier = await getServerUserTier(user)
-    const entitlements = await getServerUserEntitlements(user.id, user.user_metadata)
-    const meta = user.user_metadata || {}
+    const [tier, entitlements, billingContext] = await Promise.all([
+      getServerUserTier(user),
+      getServerUserEntitlements(user.id, null),
+      getAuthoritativeBillingContext(user.id),
+    ])
 
     const response = NextResponse.json({
       success: true,
@@ -49,11 +52,11 @@ export async function GET() {
       user_id: user.id,
       email: user.email,
       entitlements,
-      billing_history: meta.billing_history || [],
-      purchased_storage_packs: meta.purchased_storage_packs || [],
-      byok_configured: Boolean(meta.byok_gemini_key),
-      renewal_date: meta.plan_renewal_date || null,
-      activated_at: meta.plan_activated_at || null,
+      billing_history: billingContext.billingHistory,
+      purchased_storage_packs: billingContext.purchasedStoragePacks,
+      byok_configured: billingContext.byokConfigured,
+      renewal_date: entitlements.renewalDate,
+      activated_at: entitlements.activatedAt,
     })
 
     response.cookies.delete('filemind_plan')
@@ -103,16 +106,15 @@ export async function POST(req: Request) {
         return NextResponse.json({ error: 'Invalid Gemini API key provided' }, { status: 400 })
       }
 
-      const admin = createSupabaseAdminClient(
-        process.env.NEXT_PUBLIC_SUPABASE_URL!,
-        process.env.SUPABASE_SERVICE_ROLE_KEY!
-      )
+      const admin = getSubscriptionAdminClient()
+      const { data: freshUser } = await admin.auth.admin.getUserById(user.id)
+      const currentAppMeta = (freshUser?.user?.app_metadata || {}) as Record<string, unknown>
 
-      const currentMeta = user.user_metadata || {}
       await admin.auth.admin.updateUserById(user.id, {
-        user_metadata: {
-          ...currentMeta,
+        app_metadata: {
+          ...currentAppMeta,
           byok_gemini_key: apiKey.trim(),
+          byok_configured: true,
           byok_updated_at: new Date().toISOString(),
         },
       })
@@ -124,18 +126,22 @@ export async function POST(req: Request) {
     }
 
     if (action === 'remove_byok') {
-      const admin = createSupabaseAdminClient(
-        process.env.NEXT_PUBLIC_SUPABASE_URL!,
-        process.env.SUPABASE_SERVICE_ROLE_KEY!
-      )
+      const admin = getSubscriptionAdminClient()
+      const { data: freshUser } = await admin.auth.admin.getUserById(user.id)
+      const currentAppMeta = (freshUser?.user?.app_metadata || {}) as Record<string, unknown>
+      const updatedAppMeta = { ...currentAppMeta }
+      delete updatedAppMeta.byok_gemini_key
+      delete updatedAppMeta.byok_configured
+      delete updatedAppMeta.byok_updated_at
 
-      const currentMeta = user.user_metadata || {}
-      const updatedMeta = { ...currentMeta }
-      delete updatedMeta.byok_gemini_key
-      delete updatedMeta.byok_updated_at
+      const currentUserMeta = (freshUser?.user?.user_metadata || {}) as Record<string, unknown>
+      const cleanedUserMeta = { ...currentUserMeta }
+      delete cleanedUserMeta.byok_gemini_key
+      delete cleanedUserMeta.byok_updated_at
 
       await admin.auth.admin.updateUserById(user.id, {
-        user_metadata: updatedMeta,
+        app_metadata: updatedAppMeta,
+        user_metadata: cleanedUserMeta,
       })
 
       return NextResponse.json({

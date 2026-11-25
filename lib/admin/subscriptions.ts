@@ -32,7 +32,8 @@ export async function grantManualSubscription(params: ManualGrantParams) {
     expiresAt = new Date(now.getTime() + durationDays * 24 * 60 * 60 * 1000)
   }
 
-  const currentMeta = userData.user.user_metadata || {}
+  const currentAppMeta = (userData.user.app_metadata || {}) as Record<string, unknown>
+  const currentUserMeta = (userData.user.user_metadata || {}) as Record<string, unknown>
 
   const manualGrantInfo = {
     is_manual: true,
@@ -45,8 +46,8 @@ export async function grantManualSubscription(params: ManualGrantParams) {
     reason: reason || 'Manual administrative grant',
   }
 
-  const updatedMeta = {
-    ...currentMeta,
+  const updatedAppMeta = {
+    ...currentAppMeta,
     tier,
     plan_tier: tier,
     plan: tier,
@@ -57,8 +58,17 @@ export async function grantManualSubscription(params: ManualGrantParams) {
     manual_grant: manualGrantInfo,
   }
 
+  const cleanedUserMeta = { ...currentUserMeta }
+  delete cleanedUserMeta.tier
+  delete cleanedUserMeta.plan_tier
+  delete cleanedUserMeta.plan
+  delete cleanedUserMeta.subscription
+  delete cleanedUserMeta.is_pro
+  delete cleanedUserMeta.manual_grant
+
   const { error: updateErr } = await admin.auth.admin.updateUserById(targetUserId, {
-    user_metadata: updatedMeta,
+    app_metadata: updatedAppMeta,
+    user_metadata: cleanedUserMeta,
   })
 
   if (updateErr) {
@@ -132,22 +142,34 @@ export async function revokeManualSubscription(params: RevokeGrantParams) {
     throw new Error('Target user not found.')
   }
 
-  const currentMeta = userData.user.user_metadata || {}
+  const currentAppMeta = (userData.user.app_metadata || {}) as Record<string, unknown>
+  const currentUserMeta = (userData.user.user_metadata || {}) as Record<string, unknown>
 
-  const updatedMeta = {
-    ...currentMeta,
+  const updatedAppMeta = {
+    ...currentAppMeta,
     tier: 'free',
     plan_tier: 'free',
     plan: 'free',
     is_pro: false,
+    paid_tier: null,
+    paid_renewal_date: null,
     plan_name: PLAN_CONFIGS.free.name,
     plan_renewal_date: null,
     manual_grant: null,
     manual_grant_revoked_at: new Date().toISOString(),
   }
 
+  const cleanedUserMeta = { ...currentUserMeta }
+  delete cleanedUserMeta.tier
+  delete cleanedUserMeta.plan_tier
+  delete cleanedUserMeta.plan
+  delete cleanedUserMeta.subscription
+  delete cleanedUserMeta.is_pro
+  delete cleanedUserMeta.manual_grant
+
   const { error: updateErr } = await admin.auth.admin.updateUserById(targetUserId, {
-    user_metadata: updatedMeta,
+    app_metadata: updatedAppMeta,
+    user_metadata: cleanedUserMeta,
   })
 
   if (updateErr) {
@@ -245,7 +267,7 @@ export async function listManualGrants(filter: { page?: number; limit?: number; 
     }> = []
     if (usersData?.users) {
       for (const u of usersData.users) {
-        const meta = u.user_metadata || {}
+        const meta = u.app_metadata || {}
         if (meta.manual_grant) {
           const mg = meta.manual_grant
           const expiresAt = mg.expires_at ? new Date(mg.expires_at) : null

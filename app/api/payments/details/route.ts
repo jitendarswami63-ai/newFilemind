@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { getRazorpayClient } from '@/lib/payments/razorpay'
+import { getAuthoritativeBillingContext } from '@/lib/subscription/plan-server'
 
 export const dynamic = 'force-dynamic'
 export const revalidate = 0
@@ -23,13 +24,9 @@ export async function GET(req: Request) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
 
-    const meta = (user.user_metadata || {}) as Record<string, unknown>
-    const billingHistory = Array.isArray(meta.billing_history)
-      ? (meta.billing_history as Array<{ paymentId?: string; orderId?: string; id?: string }>)
-      : []
-    const purchasedPacks = Array.isArray(meta.purchased_storage_packs)
-      ? (meta.purchased_storage_packs as Array<{ paymentId?: string; orderId?: string }>)
-      : []
+    const billingCtx = await getAuthoritativeBillingContext(user.id)
+    const billingHistory = billingCtx.billingHistory as Array<{ paymentId?: string; orderId?: string; id?: string }>
+    const purchasedPacks = billingCtx.purchasedStoragePacks as Array<{ paymentId?: string; orderId?: string }>
 
     const userOwnsPayment =
       billingHistory.some(

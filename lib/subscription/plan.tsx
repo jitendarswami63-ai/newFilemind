@@ -24,11 +24,12 @@ export interface UserPlanInfo {
 export interface PlanUserLike {
   id?: string
   email?: string | null
+  app_metadata?: Record<string, unknown> | null
   user_metadata?: Record<string, unknown> | null
 }
 
 export function isUserPro(
-  user?: { user_metadata?: Record<string, unknown> | null } | null
+  user?: PlanUserLike | null
 ): boolean {
   if (!user) return false
   const tier = getUserPlanTier(user)

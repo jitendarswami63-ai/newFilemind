@@ -14,6 +14,7 @@ export interface ProviderGenerateOptions {
   model?: string
   timeoutMs?: number
   apiKey?: string
+  strictByok?: boolean
 }
 
 export interface ProviderGenerateResult {

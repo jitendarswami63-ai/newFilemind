@@ -741,7 +741,7 @@ export async function processUniversalFile(
   if (!effectiveByok) {
     try {
       const { data: ownerData } = await admin.auth.admin.getUserById(doc.user_id)
-      const ownerByok = ownerData?.user?.user_metadata?.byok_gemini_key
+      const ownerByok = ownerData?.user?.app_metadata?.byok_gemini_key
       if (typeof ownerByok === 'string' && ownerByok.trim()) {
         effectiveByok = ownerByok.trim()
       }

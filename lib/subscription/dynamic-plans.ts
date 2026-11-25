@@ -91,7 +91,7 @@ async function findPrimaryAdminUser(adminClient: ReturnType<typeof getAdminClien
     if (found) return found
   }
 
-  return data.users[0] || null
+  return null
 }
 
 export async function getLivePlanConfigs(forceRefresh = false): Promise<LivePlanConfigsResult> {
@@ -140,8 +140,8 @@ export async function getLivePlanConfigs(forceRefresh = false): Promise<LivePlan
     } catch {}
 
     const adminUser = await findPrimaryAdminUser(adminClient)
-    const customPlans = adminUser?.user_metadata?.custom_plans
-    const customPacks = adminUser?.user_metadata?.custom_storage_packs
+    const customPlans = adminUser?.app_metadata?.custom_plans
+    const customPacks = adminUser?.app_metadata?.custom_storage_packs
 
     if (customPlans) {
       const mergedPlans: Record<PlanTier, PlanConfig> = {
@@ -235,7 +235,7 @@ export async function saveLivePlanConfigs(
     )
   } catch {}
 
-  const currentMetadata = adminUser.user_metadata || {}
+  const currentMetadata = adminUser.app_metadata || {}
   const updatePayload = {
     ...currentMetadata,
     custom_plans: mergedPlans,
@@ -245,7 +245,7 @@ export async function saveLivePlanConfigs(
   }
 
   const { error } = await adminClient.auth.admin.updateUserById(adminUser.id, {
-    user_metadata: updatePayload,
+    app_metadata: updatePayload,
   })
 
   if (error) {
@@ -273,14 +273,14 @@ export async function resetLivePlanConfigs(adminEmail?: string): Promise<LivePla
       await adminClient.from('website_content').delete().eq('id', 'pricing_plans')
     } catch {}
 
-    const meta = { ...(adminUser.user_metadata || {}) }
+    const meta = { ...(adminUser.app_metadata || {}) }
     delete meta.custom_plans
     delete meta.custom_storage_packs
     delete meta.custom_plans_updated_at
     delete meta.custom_plans_updated_by
 
     await adminClient.auth.admin.updateUserById(adminUser.id, {
-      user_metadata: meta,
+      app_metadata: meta,
     })
   }
 

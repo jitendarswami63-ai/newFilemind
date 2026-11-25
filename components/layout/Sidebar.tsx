@@ -13,16 +13,16 @@ import { useUserPlan, clearLegacyCookies, invalidatePlanCache } from '@/lib/subs
 import { useUpgradeModal } from '@/components/subscription/UpgradeModalContext'
 import { checkIsAdminClient } from '@/lib/admin/admin-client'
 
-export function Sidebar({ user }: { user: { email?: string; user_metadata?: Record<string, unknown> } | null }) {
+export function Sidebar({ user }: { user: { email?: string; app_metadata?: Record<string, unknown>; user_metadata?: Record<string, unknown> } | null }) {
   const pathname = usePathname()
   const router = useRouter()
   const supabase = createClient()
   const { isCollapsed, toggleCollapse } = useSidebar()
-  const { isPro, isElite, tier } = useUserPlan(user)
+  const { isPro, isElite, tier, entitlements } = useUserPlan(user)
   const { openUpgradeModal } = useUpgradeModal()
   const [isAdmin, setIsAdmin] = useState(false)
 
-  const hasByok = Boolean(user?.user_metadata?.byok_gemini_key)
+  const hasByok = Boolean(entitlements?.byokConfigured || user?.app_metadata?.byok_configured || user?.app_metadata?.byok_gemini_key)
 
   useEffect(() => {
     if (!user?.email) return

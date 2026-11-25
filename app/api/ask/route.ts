@@ -341,8 +341,8 @@ export async function POST(request: NextRequest) {
     }
 
     const byokApiKey =
-      typeof user.user_metadata?.byok_gemini_key === 'string' && user.user_metadata.byok_gemini_key.trim()
-        ? user.user_metadata.byok_gemini_key.trim()
+      typeof user.app_metadata?.byok_gemini_key === 'string' && user.app_metadata.byok_gemini_key.trim()
+        ? user.app_metadata.byok_gemini_key.trim()
         : undefined
 
     const result = await askAiQuestion(supabase, {
@@ -352,6 +352,7 @@ export async function POST(request: NextRequest) {
       provider,
       model,
       apiKey: byokApiKey,
+      strictByok: !entitlements.isPaidPlan && Boolean(byokApiKey),
     })
 
     await incrementUserAiUsage(user.id)

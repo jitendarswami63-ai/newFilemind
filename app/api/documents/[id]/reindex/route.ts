@@ -96,8 +96,8 @@ export async function POST(
   }
 
   const byokApiKey =
-    typeof user.user_metadata?.byok_gemini_key === 'string' && user.user_metadata.byok_gemini_key.trim()
-      ? user.user_metadata.byok_gemini_key.trim()
+    typeof user.app_metadata?.byok_gemini_key === 'string' && user.app_metadata.byok_gemini_key.trim()
+      ? user.app_metadata.byok_gemini_key.trim()
       : undefined
 
   after(async () => {

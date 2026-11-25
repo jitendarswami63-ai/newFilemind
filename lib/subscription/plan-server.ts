@@ -7,10 +7,11 @@ import {
   getUserPlanTier,
   calculateUserEntitlements,
   UserEntitlements,
+  PlanUserMetadataContainer,
 } from './plans'
 import { getLivePlanConfigs } from './dynamic-plans'
 
-function getAdminClient() {
+export function getSubscriptionAdminClient() {
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL
   const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY
 
@@ -26,25 +27,49 @@ function getAdminClient() {
   })
 }
 
+const TIER_RANK: Record<PlanTier, number> = {
+  free: 0,
+  pro: 1,
+  elite: 2,
+}
+
+function highestTier(a: PlanTier, b: PlanTier): PlanTier {
+  return TIER_RANK[a] >= TIER_RANK[b] ? a : b
+}
+
 export async function isServerUserPro(
-  user?: { id?: string; user_metadata?: Record<string, unknown> | null } | null
+  user?: PlanUserMetadataContainer | null
 ): Promise<boolean> {
   if (!user) return false
   const tier = await getServerUserTier(user)
   return tier === 'pro' || tier === 'elite'
 }
 
+/**
+ * Authoritatively resolves a user's subscription tier on the server.
+ * NEVER trusts client-writable `user_metadata`.
+ * Combines:
+ * 1. `public.admin_subscription_grants` table (active & non-expired)
+ * 2. `public.user_subscriptions` table (if applied & non-expired)
+ * 3. Server-controlled `auth.users.app_metadata` fetched fresh from Supabase Admin API
+ */
 export async function getServerUserTier(
-  user?: { id?: string; user_metadata?: Record<string, unknown> | null } | null
+  user?: PlanUserMetadataContainer | null
 ): Promise<PlanTier> {
   if (!user) return 'free'
-  const metaTier = getUserPlanTier(user)
-  if (metaTier === 'elite') return 'elite'
 
-  if (user.id) {
-    try {
-      const admin = getAdminClient()
-      const { data: activeGrant } = await admin
+  if (!user.id) {
+    return getUserPlanTier({ app_metadata: user.app_metadata })
+  }
+
+  let resolvedTier: PlanTier = 'free'
+
+  try {
+    const admin = getSubscriptionAdminClient()
+
+    const [freshUserRes, grantRes, subRes] = await Promise.all([
+      admin.auth.admin.getUserById(user.id),
+      admin
         .from('admin_subscription_grants')
         .select('tier, expires_at, status')
         .eq('user_id', user.id)
@@ -52,98 +77,218 @@ export async function getServerUserTier(
         .order('created_at', { ascending: false })
         .limit(1)
         .maybeSingle()
+        .then((r) => r, () => ({ data: null, error: null })),
+      admin
+        .from('user_subscriptions')
+        .select('tier, expires_at')
+        .eq('user_id', user.id)
+        .maybeSingle()
+        .then((r) => r, () => ({ data: null, error: null })),
+    ])
 
-      if (activeGrant) {
-        const isExpired = activeGrant.expires_at && new Date(activeGrant.expires_at).getTime() < Date.now()
-        if (!isExpired) {
-          const grantTier = String(activeGrant.tier).toLowerCase()
-          if (grantTier === 'elite' || grantTier === 'pro') {
-            return grantTier as PlanTier
-          }
-        }
-      }
-
-      if (metaTier === 'free') {
-        const { data: freshUser } = await admin.auth.admin.getUserById(user.id)
-        if (freshUser?.user) {
-          const freshTier = getUserPlanTier(freshUser.user)
-          if (freshTier !== 'free') {
-            return freshTier
-          }
-        }
-      }
-    } catch (err) {
-      console.warn('[getServerUserTier] Authoritative lookup warning:', err)
+    if (freshUserRes.data?.user) {
+      const appTier = getUserPlanTier({ app_metadata: freshUserRes.data.user.app_metadata })
+      resolvedTier = highestTier(resolvedTier, appTier)
+    } else if (user.app_metadata) {
+      const appTier = getUserPlanTier({ app_metadata: user.app_metadata })
+      resolvedTier = highestTier(resolvedTier, appTier)
     }
+
+    const activeGrant = grantRes?.data as { tier?: string; expires_at?: string | null; status?: string } | null
+    if (activeGrant) {
+      const isExpired = activeGrant.expires_at && new Date(activeGrant.expires_at).getTime() <= Date.now()
+      if (!isExpired) {
+        const grantTier = String(activeGrant.tier || '').toLowerCase()
+        if (grantTier === 'elite' || grantTier === 'pro') {
+          resolvedTier = highestTier(resolvedTier, grantTier as PlanTier)
+        }
+      }
+    }
+
+    const dbSub = subRes?.data as { tier?: string; expires_at?: string | null } | null
+    if (dbSub) {
+      const isExpired = dbSub.expires_at && new Date(dbSub.expires_at).getTime() <= Date.now()
+      if (!isExpired) {
+        const dbTier = String(dbSub.tier || '').toLowerCase()
+        if (dbTier === 'elite' || dbTier === 'pro') {
+          resolvedTier = highestTier(resolvedTier, dbTier as PlanTier)
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[getServerUserTier] Authoritative lookup warning:', err)
+    return getUserPlanTier({ app_metadata: user.app_metadata })
   }
 
-  return metaTier
+  return resolvedTier
 }
 
+/**
+ * Authoritatively computes complete user entitlements on the server.
+ * `_ignoredUserMetadata` is retained only for backwards parameter compatibility and is NEVER trusted.
+ */
 export async function getServerUserEntitlements(
   userId: string,
-  userMetadata?: Record<string, unknown> | null,
+  _ignoredUserMetadata?: Record<string, unknown> | null,
   includeStorage: boolean = true
 ): Promise<UserEntitlements> {
   let totalUsedBytes = 0
-  let effectiveMetadata: Record<string, unknown> = userMetadata ? { ...userMetadata } : {}
+  let effectiveAppMeta: Record<string, unknown> = {}
 
   try {
-    const admin = getAdminClient()
+    const admin = getSubscriptionAdminClient()
 
-    const currentTier = getUserPlanTier({ user_metadata: effectiveMetadata })
-    if (currentTier !== 'elite') {
-      const { data: activeGrant } = await admin
+    const [freshUserRes, grantRes, subRes, storageRes] = await Promise.all([
+      admin.auth.admin.getUserById(userId),
+      admin
         .from('admin_subscription_grants')
-        .select('tier, expires_at, status')
+        .select('tier, expires_at, status, starts_at')
         .eq('user_id', userId)
         .eq('status', 'active')
         .order('created_at', { ascending: false })
         .limit(1)
         .maybeSingle()
+        .then((r) => r, () => ({ data: null, error: null })),
+      admin
+        .from('user_subscriptions')
+        .select('tier, additional_storage_bytes, activated_at, expires_at, ai_usage_month, ai_usage_count')
+        .eq('user_id', userId)
+        .maybeSingle()
+        .then((r) => r, () => ({ data: null, error: null })),
+      includeStorage
+        ? admin.from('documents').select('file_size').eq('user_id', userId)
+        : Promise.resolve({ data: null, error: null }),
+    ])
 
-      if (activeGrant) {
-        const isExpired = activeGrant.expires_at && new Date(activeGrant.expires_at).getTime() < Date.now()
-        if (!isExpired) {
-          const grantTier = String(activeGrant.tier).toLowerCase()
-          if (grantTier === 'elite' || grantTier === 'pro') {
-            effectiveMetadata.tier = grantTier
-            effectiveMetadata.plan_tier = grantTier
-            effectiveMetadata.plan = grantTier
-            effectiveMetadata.is_pro = true
+    if (freshUserRes.data?.user?.app_metadata) {
+      effectiveAppMeta = { ...freshUserRes.data.user.app_metadata }
+    }
+
+    let authoritativeTier = getUserPlanTier({ app_metadata: effectiveAppMeta })
+
+    const activeGrant = grantRes?.data as {
+      tier?: string
+      expires_at?: string | null
+      starts_at?: string | null
+    } | null
+
+    if (activeGrant) {
+      const isExpired = activeGrant.expires_at && new Date(activeGrant.expires_at).getTime() <= Date.now()
+      if (!isExpired) {
+        const grantTier = String(activeGrant.tier || '').toLowerCase()
+        if (grantTier === 'elite' || grantTier === 'pro') {
+          authoritativeTier = highestTier(authoritativeTier, grantTier as PlanTier)
+          effectiveAppMeta.manual_grant = {
+            tier: grantTier,
+            expires_at: activeGrant.expires_at || null,
+            granted_at: activeGrant.starts_at || null,
           }
-        }
-      } else if (currentTier === 'free') {
-        const { data: freshUser } = await admin.auth.admin.getUserById(userId)
-        if (freshUser?.user?.user_metadata) {
-          const freshTier = getUserPlanTier(freshUser.user)
-          if (freshTier !== 'free') {
-            effectiveMetadata = { ...effectiveMetadata, ...freshUser.user.user_metadata }
+          if (activeGrant.expires_at && !effectiveAppMeta.plan_renewal_date) {
+            effectiveAppMeta.plan_renewal_date = activeGrant.expires_at
           }
         }
       }
     }
 
-    if (includeStorage) {
-      const { data, error } = await admin
-        .from('documents')
-        .select('file_size')
-        .eq('user_id', userId)
+    const dbSub = subRes?.data as {
+      tier?: string
+      additional_storage_bytes?: number
+      activated_at?: string | null
+      expires_at?: string | null
+      ai_usage_month?: string | null
+      ai_usage_count?: number
+    } | null
 
-      if (!error && Array.isArray(data)) {
-        totalUsedBytes = data.reduce((acc, row) => acc + (Number(row.file_size) || 0), 0)
+    if (dbSub) {
+      const isExpired = dbSub.expires_at && new Date(dbSub.expires_at).getTime() <= Date.now()
+      if (!isExpired) {
+        const dbTier = String(dbSub.tier || '').toLowerCase()
+        if (dbTier === 'elite' || dbTier === 'pro') {
+          authoritativeTier = highestTier(authoritativeTier, dbTier as PlanTier)
+        }
       }
+      if (typeof dbSub.additional_storage_bytes === 'number') {
+        effectiveAppMeta.additional_storage_bytes = Math.max(
+          Number(effectiveAppMeta.additional_storage_bytes) || 0,
+          dbSub.additional_storage_bytes
+        )
+      }
+      if (dbSub.ai_usage_month && typeof dbSub.ai_usage_count === 'number') {
+        effectiveAppMeta.ai_usage = {
+          month: dbSub.ai_usage_month,
+          count: dbSub.ai_usage_count,
+        }
+      }
+      if (dbSub.activated_at && !effectiveAppMeta.plan_activated_at) {
+        effectiveAppMeta.plan_activated_at = dbSub.activated_at
+      }
+      if (dbSub.expires_at && !effectiveAppMeta.plan_renewal_date) {
+        effectiveAppMeta.plan_renewal_date = dbSub.expires_at
+      }
+    }
+
+    if (authoritativeTier !== 'free') {
+      effectiveAppMeta.tier = authoritativeTier
+      effectiveAppMeta.plan_tier = authoritativeTier
+      effectiveAppMeta.plan = authoritativeTier
+      effectiveAppMeta.is_pro = true
+    } else {
+      effectiveAppMeta.tier = 'free'
+      effectiveAppMeta.plan_tier = 'free'
+      effectiveAppMeta.plan = 'free'
+      effectiveAppMeta.is_pro = false
+    }
+
+    if (includeStorage && !storageRes.error && Array.isArray(storageRes.data)) {
+      totalUsedBytes = storageRes.data.reduce((acc, row) => acc + (Number(row.file_size) || 0), 0)
     }
   } catch (err) {
-    console.error('[getServerUserEntitlements] Error computing used storage:', err)
+    console.error('[getServerUserEntitlements] Error resolving entitlements:', err)
   }
 
   const liveConfigs = await getLivePlanConfigs().catch(() => null)
   return calculateUserEntitlements(
-    { user_metadata: effectiveMetadata },
+    { id: userId, app_metadata: effectiveAppMeta },
     totalUsedBytes,
     liveConfigs?.plans || PLAN_CONFIGS
   )
+}
+
+export async function getAuthoritativeBillingContext(userId: string): Promise<{
+  appMeta: Record<string, unknown>
+  billingHistory: Array<Record<string, unknown>>
+  purchasedStoragePacks: Array<Record<string, unknown>>
+  byokConfigured: boolean
+  byokApiKey?: string
+}> {
+  try {
+    const admin = getSubscriptionAdminClient()
+    const { data } = await admin.auth.admin.getUserById(userId)
+    const appMeta = (data?.user?.app_metadata || {}) as Record<string, unknown>
+    const billingHistory = Array.isArray(appMeta.billing_history)
+      ? (appMeta.billing_history as Array<Record<string, unknown>>)
+      : []
+    const purchasedStoragePacks = Array.isArray(appMeta.purchased_storage_packs)
+      ? (appMeta.purchased_storage_packs as Array<Record<string, unknown>>)
+      : []
+    const rawKey = typeof appMeta.byok_gemini_key === 'string' && appMeta.byok_gemini_key.trim()
+      ? appMeta.byok_gemini_key.trim()
+      : undefined
+    return {
+      appMeta,
+      billingHistory,
+      purchasedStoragePacks,
+      byokConfigured: Boolean(appMeta.byok_configured || rawKey),
+      byokApiKey: rawKey,
+    }
+  } catch {
+    return {
+      appMeta: {},
+      billingHistory: [],
+      purchasedStoragePacks: [],
+      byokConfigured: false,
+    }
+  }
 }
 
 export async function promoteUserPlan(
@@ -152,7 +297,7 @@ export async function promoteUserPlan(
   metadataExtra: Record<string, unknown> = {}
 ): Promise<boolean> {
   try {
-    const admin = getAdminClient()
+    const admin = getSubscriptionAdminClient()
     const [{ data: userData, error: getUserError }, liveConfigs] = await Promise.all([
       admin.auth.admin.getUserById(userId),
       getLivePlanConfigs().catch(() => null),
@@ -164,12 +309,13 @@ export async function promoteUserPlan(
 
     const activePlans = liveConfigs?.plans || PLAN_CONFIGS
     const activePlan = activePlans[tier] || PLAN_CONFIGS[tier]
-    const currentMeta = (userData.user.user_metadata || {}) as Record<string, unknown>
+    const currentAppMeta = (userData.user.app_metadata || {}) as Record<string, unknown>
+    const currentUserMeta = (userData.user.user_metadata || {}) as Record<string, unknown>
     const now = new Date()
     const renewalDate = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000).toISOString()
 
-    const billingHistory = Array.isArray(currentMeta.billing_history)
-      ? [...(currentMeta.billing_history as Array<Record<string, unknown>>)]
+    const billingHistory = Array.isArray(currentAppMeta.billing_history)
+      ? [...(currentAppMeta.billing_history as Array<Record<string, unknown>>)]
       : []
 
     if (metadataExtra.razorpay_payment_id) {
@@ -187,19 +333,21 @@ export async function promoteUserPlan(
           orderId: metadataExtra.razorpay_order_id,
           paymentId: metadataExtra.razorpay_payment_id,
           status: metadataExtra.transaction_status || 'paid',
-          customerName: metadataExtra.customer_name || userData.user.user_metadata?.full_name || 'FileMind User',
+          customerName: metadataExtra.customer_name || currentUserMeta.full_name || 'FileMind User',
           customerEmail: metadataExtra.customer_email || userData.user.email || '',
-          customerPhone: metadataExtra.customer_phone || userData.user.phone || userData.user.user_metadata?.phone || '',
+          customerPhone: metadataExtra.customer_phone || userData.user.phone || currentUserMeta.phone || '',
         })
       }
     }
 
-    const updatedMeta = {
-      ...currentMeta,
+    const updatedAppMeta: Record<string, unknown> = {
+      ...currentAppMeta,
       tier,
       plan_tier: tier,
       plan: tier,
       is_pro: true,
+      paid_tier: tier,
+      paid_renewal_date: renewalDate,
       plan_name: activePlan.name,
       plan_activated_at: now.toISOString(),
       plan_renewal_date: renewalDate,
@@ -207,14 +355,55 @@ export async function promoteUserPlan(
       ...metadataExtra,
     }
 
+    // Strip any legacy client-writable entitlement keys from user_metadata
+    const cleanedUserMeta = { ...currentUserMeta }
+    delete cleanedUserMeta.tier
+    delete cleanedUserMeta.plan_tier
+    delete cleanedUserMeta.plan
+    delete cleanedUserMeta.subscription
+    delete cleanedUserMeta.is_pro
+    delete cleanedUserMeta.manual_grant
+
     const { error: updateError } = await admin.auth.admin.updateUserById(userId, {
-      user_metadata: updatedMeta,
+      app_metadata: updatedAppMeta,
+      user_metadata: cleanedUserMeta,
     })
 
     if (updateError) {
       console.error('[promoteUserPlan] Metadata update failed:', updateError)
       return false
     }
+
+    // Best-effort authoritative DB ledger write (if migration 15 is applied)
+    try {
+      await admin.from('user_subscriptions').upsert(
+        {
+          user_id: userId,
+          tier,
+          source: 'razorpay',
+          additional_storage_bytes: Number(updatedAppMeta.additional_storage_bytes) || 0,
+          activated_at: now.toISOString(),
+          expires_at: renewalDate,
+          updated_at: now.toISOString(),
+        },
+        { onConflict: 'user_id' }
+      )
+      if (metadataExtra.razorpay_payment_id) {
+        await admin.from('verified_payments').upsert(
+          {
+            user_id: userId,
+            razorpay_order_id: String(metadataExtra.razorpay_order_id || ''),
+            razorpay_payment_id: String(metadataExtra.razorpay_payment_id),
+            item_type: 'subscription',
+            plan_tier: tier,
+            amount_paise: Math.round((Number(metadataExtra.amount_paid_inr) || activePlan.priceINR) * 100),
+            currency: 'INR',
+            status: String(metadataExtra.transaction_status || 'paid'),
+          },
+          { onConflict: 'razorpay_payment_id' }
+        )
+      }
+    } catch {}
 
     return true
   } catch (error) {
@@ -229,34 +418,66 @@ export async function promoteUserToPro(userId: string, metadataExtra: Record<str
 
 export async function downgradeUserToFree(userId: string): Promise<boolean> {
   try {
-    const admin = getAdminClient()
+    const admin = getSubscriptionAdminClient()
     const { data: userData, error: getUserError } = await admin.auth.admin.getUserById(userId)
     if (getUserError || !userData?.user) {
       console.error('[downgradeUserToFree] User lookup failed:', getUserError)
       return false
     }
 
-    const currentMeta = userData.user.user_metadata || {}
+    const currentAppMeta = (userData.user.app_metadata || {}) as Record<string, unknown>
+    const currentUserMeta = (userData.user.user_metadata || {}) as Record<string, unknown>
 
-    const updatedMeta = {
-      ...currentMeta,
+    const updatedAppMeta = {
+      ...currentAppMeta,
       tier: 'free',
       plan_tier: 'free',
       plan: 'free',
       is_pro: false,
+      paid_tier: null,
+      paid_renewal_date: null,
+      manual_grant: null,
       plan_name: PLAN_CONFIGS.free.name,
       plan_downgraded_at: new Date().toISOString(),
       plan_renewal_date: null,
     }
 
+    const cleanedUserMeta = { ...currentUserMeta }
+    delete cleanedUserMeta.tier
+    delete cleanedUserMeta.plan_tier
+    delete cleanedUserMeta.plan
+    delete cleanedUserMeta.subscription
+    delete cleanedUserMeta.is_pro
+    delete cleanedUserMeta.manual_grant
+
     const { error: updateError } = await admin.auth.admin.updateUserById(userId, {
-      user_metadata: updatedMeta,
+      app_metadata: updatedAppMeta,
+      user_metadata: cleanedUserMeta,
     })
 
     if (updateError) {
       console.error('[downgradeUserToFree] Update failed:', updateError)
       return false
     }
+
+    try {
+      await admin
+        .from('admin_subscription_grants')
+        .update({ status: 'revoked', revoked_at: new Date().toISOString() })
+        .eq('user_id', userId)
+        .eq('status', 'active')
+
+      await admin.from('user_subscriptions').upsert(
+        {
+          user_id: userId,
+          tier: 'free',
+          source: 'free',
+          expires_at: null,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'user_id' }
+      )
+    } catch {}
 
     return true
   } catch (error) {
@@ -279,18 +500,19 @@ export async function addStoragePackToUser(
   }
 
   try {
-    const admin = getAdminClient()
+    const admin = getSubscriptionAdminClient()
     const { data: userData, error: getUserError } = await admin.auth.admin.getUserById(userId)
     if (getUserError || !userData?.user) {
       console.error('[addStoragePackToUser] User lookup failed:', getUserError)
       return false
     }
 
-    const currentMeta = (userData.user.user_metadata || {}) as Record<string, unknown>
-    const currentAdditional = Number(currentMeta.additional_storage_bytes) || 0
+    const currentAppMeta = (userData.user.app_metadata || {}) as Record<string, unknown>
+    const currentUserMeta = (userData.user.user_metadata || {}) as Record<string, unknown>
+    const currentAdditional = Number(currentAppMeta.additional_storage_bytes) || 0
 
-    const billingHistory = Array.isArray(currentMeta.billing_history)
-      ? [...(currentMeta.billing_history as Array<Record<string, unknown>>)]
+    const billingHistory = Array.isArray(currentAppMeta.billing_history)
+      ? [...(currentAppMeta.billing_history as Array<Record<string, unknown>>)]
       : []
 
     const isDuplicate = billingHistory.some(
@@ -302,8 +524,8 @@ export async function addStoragePackToUser(
     }
 
     const newAdditional = currentAdditional + pack.storageBytes
-    const purchasedPacks = Array.isArray(currentMeta.purchased_storage_packs)
-      ? [...(currentMeta.purchased_storage_packs as Array<Record<string, unknown>>)]
+    const purchasedPacks = Array.isArray(currentAppMeta.purchased_storage_packs)
+      ? [...(currentAppMeta.purchased_storage_packs as Array<Record<string, unknown>>)]
       : []
 
     const now = new Date().toISOString()
@@ -327,13 +549,13 @@ export async function addStoragePackToUser(
       orderId: metadataExtra.razorpay_order_id,
       paymentId: metadataExtra.razorpay_payment_id,
       status: metadataExtra.transaction_status || 'paid',
-      customerName: metadataExtra.customer_name || userData.user.user_metadata?.full_name || 'FileMind User',
+      customerName: metadataExtra.customer_name || currentUserMeta.full_name || 'FileMind User',
       customerEmail: metadataExtra.customer_email || userData.user.email || '',
-      customerPhone: metadataExtra.customer_phone || userData.user.phone || userData.user.user_metadata?.phone || '',
+      customerPhone: metadataExtra.customer_phone || userData.user.phone || currentUserMeta.phone || '',
     })
 
-    const updatedMeta = {
-      ...currentMeta,
+    const updatedAppMeta = {
+      ...currentAppMeta,
       additional_storage_bytes: newAdditional,
       purchased_storage_packs: purchasedPacks,
       billing_history: billingHistory.slice(0, 50),
@@ -341,13 +563,40 @@ export async function addStoragePackToUser(
     }
 
     const { error: updateError } = await admin.auth.admin.updateUserById(userId, {
-      user_metadata: updatedMeta,
+      app_metadata: updatedAppMeta,
     })
 
     if (updateError) {
       console.error('[addStoragePackToUser] Metadata update failed:', updateError)
       return false
     }
+
+    try {
+      await admin.from('user_subscriptions').upsert(
+        {
+          user_id: userId,
+          tier: getUserPlanTier({ app_metadata: updatedAppMeta }),
+          additional_storage_bytes: newAdditional,
+          updated_at: now,
+        },
+        { onConflict: 'user_id' }
+      )
+      if (metadataExtra.razorpay_payment_id) {
+        await admin.from('verified_payments').upsert(
+          {
+            user_id: userId,
+            razorpay_order_id: String(metadataExtra.razorpay_order_id || ''),
+            razorpay_payment_id: String(metadataExtra.razorpay_payment_id),
+            item_type: 'storage_pack',
+            pack_id: pack.id,
+            amount_paise: Math.round((Number(metadataExtra.amount_paid_inr) || pack.priceINR) * 100),
+            currency: 'INR',
+            status: String(metadataExtra.transaction_status || 'paid'),
+          },
+          { onConflict: 'razorpay_payment_id' }
+        )
+      }
+    } catch {}
 
     return true
   } catch (error) {
@@ -358,7 +607,7 @@ export async function addStoragePackToUser(
 
 export async function incrementUserAiUsage(userId: string): Promise<{ allowed: boolean; remaining: number }> {
   try {
-    const admin = getAdminClient()
+    const admin = getSubscriptionAdminClient()
     const [{ data: userData, error: getUserError }, liveConfigs] = await Promise.all([
       admin.auth.admin.getUserById(userId),
       getLivePlanConfigs().catch(() => null),
@@ -367,12 +616,12 @@ export async function incrementUserAiUsage(userId: string): Promise<{ allowed: b
       return { allowed: false, remaining: 0 }
     }
 
-    const meta = (userData.user.user_metadata || {}) as Record<string, unknown>
-    const tier = getUserPlanTier(userData.user)
+    const appMeta = (userData.user.app_metadata || {}) as Record<string, unknown>
+    const tier = await getServerUserTier(userData.user)
     const activePlans = liveConfigs?.plans || PLAN_CONFIGS
     const plan = activePlans[tier] || PLAN_CONFIGS[tier]
 
-    if (meta.byok_gemini_key) {
+    if (appMeta.byok_configured || appMeta.byok_gemini_key) {
       return { allowed: true, remaining: 999999 }
     }
 
@@ -381,7 +630,7 @@ export async function incrementUserAiUsage(userId: string): Promise<{ allowed: b
     }
 
     const currentMonthKey = new Date().toISOString().slice(0, 7)
-    const aiUsageMeta = meta.ai_usage as { month?: string; count?: number } | undefined
+    const aiUsageMeta = appMeta.ai_usage as { month?: string; count?: number } | undefined
     const currentUsage = aiUsageMeta?.month === currentMonthKey ? Number(aiUsageMeta.count) || 0 : 0
 
     if (currentUsage >= plan.monthlyAiAllowance) {
@@ -390,8 +639,8 @@ export async function incrementUserAiUsage(userId: string): Promise<{ allowed: b
 
     const nextCount = currentUsage + 1
     await admin.auth.admin.updateUserById(userId, {
-      user_metadata: {
-        ...meta,
+      app_metadata: {
+        ...appMeta,
         ai_usage: {
           month: currentMonthKey,
           count: nextCount,
@@ -403,6 +652,6 @@ export async function incrementUserAiUsage(userId: string): Promise<{ allowed: b
     return { allowed: true, remaining: plan.monthlyAiAllowance - nextCount }
   } catch (err) {
     console.error('[incrementUserAiUsage] Error:', err)
-    return { allowed: true, remaining: 10 }
+    return { allowed: false, remaining: 0 }
   }
 }

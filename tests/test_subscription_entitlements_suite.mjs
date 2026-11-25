@@ -62,7 +62,7 @@ console.log('PASS: Currency formatters verified.\n')
 // 4. Quota Calculation & Threshold Warnings
 console.log('4. Checking Cumulative Quota & Warning Thresholds...')
 // Free user with 85 MB used out of 100 MB -> 85% warning
-const freeUser85 = { user_metadata: { tier: 'free' } }
+const freeUser85 = { app_metadata: { tier: 'free' } }
 const ent85 = calculateUserEntitlements(freeUser85, 85 * 1024 * 1024)
 assert.strictEqual(ent85.usagePercent, 85)
 assert.strictEqual(ent85.isWarning80, true)
@@ -81,9 +81,9 @@ const ent100 = calculateUserEntitlements(freeUser85, 100 * 1024 * 1024)
 assert.strictEqual(ent100.usagePercent, 100)
 assert.strictEqual(ent100.isQuotaExceeded, true)
 
-// Free user who purchased 5 GB add-on pack
+// Free user who purchased 5 GB add-on pack (server app_metadata)
 const freeWith5Gb = {
-  user_metadata: {
+  app_metadata: {
     tier: 'free',
     additional_storage_bytes: 5 * 1024 * 1024 * 1024,
   },
@@ -95,11 +95,12 @@ assert.strictEqual(entWithPack.isQuotaExceeded, false)
 assert.strictEqual(entWithPack.usagePercent < 5, true)
 console.log('PASS: Storage quota and warning thresholds verified.\n')
 
-// 5. Bring Your Own Key (BYOK) Logic
+// 5. Bring Your Own Key (BYOK) Logic (server app_metadata)
 console.log('5. Checking BYOK Gemini Key Entitlement...')
 const freeWithByok = {
-  user_metadata: {
+  app_metadata: {
     tier: 'free',
+    byok_configured: true,
     byok_gemini_key: 'AIzaSyFakeKeyForTest123',
   },
 }

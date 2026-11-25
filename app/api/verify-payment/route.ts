@@ -1,7 +1,11 @@
 import { NextResponse } from 'next/server'
 import crypto from 'crypto'
 import { createClient } from '@/lib/supabase/server'
-import { promoteUserPlan, addStoragePackToUser } from '@/lib/subscription/plan-server'
+import {
+  promoteUserPlan,
+  addStoragePackToUser,
+  getAuthoritativeBillingContext,
+} from '@/lib/subscription/plan-server'
 import { getRazorpayClient } from '@/lib/payments/razorpay'
 import { PLAN_CONFIGS, STORAGE_PACKS } from '@/lib/subscription/plans'
 import { getLivePlanConfigs } from '@/lib/subscription/dynamic-plans'
@@ -178,9 +182,8 @@ export async function POST(req: Request) {
       )
     }
 
-    const existingHistory = Array.isArray(userMeta.billing_history)
-      ? (userMeta.billing_history as Array<{ paymentId?: string; orderId?: string; status?: string }>)
-      : []
+    const billingCtx = await getAuthoritativeBillingContext(authenticatedUserId)
+    const existingHistory = billingCtx.billingHistory as Array<{ paymentId?: string; orderId?: string; status?: string }>
     const alreadyProcessed = existingHistory.some(
       (tx) => tx.paymentId === payment_id || (tx.orderId === order_id && tx.status === 'paid')
     )

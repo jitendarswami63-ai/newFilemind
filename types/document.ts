@@ -115,6 +115,7 @@ export interface AskAIQuestionOptions {
   provider?: 'gemini' | 'nvidia'
   model?: string
   apiKey?: string
+  strictByok?: boolean
 }
 
 export interface AskAIResult {
@@ -137,6 +138,7 @@ export interface AskAIRequest {
   provider?: 'gemini' | 'nvidia'
   model?: string
   apiKey?: string
+  strictByok?: boolean
 }
 
 export interface AskAIResponse {

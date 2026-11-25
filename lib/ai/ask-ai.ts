@@ -179,6 +179,7 @@ Please provide a factual, well-structured answer with inline document citations 
     preferredProvider: options.provider,
     model: options.model,
     apiKey: options.apiKey,
+    strictByok: options.strictByok,
   })
 
   const generatedText = generationResult.text

@@ -3,7 +3,6 @@ import {
   getUserPlanTier,
   calculateUserEntitlements,
   isFeatureAccessible,
-  PLAN_CONFIGS,
 } from '../lib/subscription/plans.ts'
 
 console.log('Testing FileMind Subscription & Entitlement Suite...\n')
@@ -12,10 +11,11 @@ console.log('--- Test Scenario 1: Free User ---')
 const freeUser = {
   id: 'usr_free_001',
   email: 'freeuser@example.com',
-  user_metadata: {
+  app_metadata: {
     tier: 'free',
     is_pro: false,
   },
+  user_metadata: {},
 }
 const freeTier = getUserPlanTier(freeUser)
 assert.equal(freeTier, 'free', 'Free user tier must be "free"')
@@ -38,11 +38,11 @@ assert.equal(isFeatureAccessible('priority_processing', freeTier), false, 'Free 
 assert.equal(isFeatureAccessible('basic_upload', freeTier), true, 'Free user can access Basic Upload')
 console.log('PASS: Scenario 1 - Free user features and limits correctly restricted.\n')
 
-console.log('--- Test Scenario 2: Manually Assigned Elite User ---')
+console.log('--- Test Scenario 2: Manually Assigned Elite User (server app_metadata) ---')
 const manualEliteUser = {
   id: 'usr_elite_manual_002',
   email: 'elite_manual@example.com',
-  user_metadata: {
+  app_metadata: {
     tier: 'elite',
     plan_tier: 'elite',
     plan: 'elite',
@@ -79,17 +79,17 @@ assert.equal(isFeatureAccessible('priority_processing', manualEliteTier), true, 
 assert.equal(isFeatureAccessible('basic_upload', manualEliteTier), true, 'Manual Elite user can access Basic Upload')
 console.log('PASS: Scenario 2 - Manually assigned Elite user receives full Elite features and limits.\n')
 
-console.log('--- Test Scenario 3: Paid Elite User ---')
+console.log('--- Test Scenario 3: Paid Elite User (server app_metadata) ---')
 const paidEliteUser = {
   id: 'usr_elite_paid_003',
   email: 'elite_paid@example.com',
-  user_metadata: {
+  app_metadata: {
     tier: 'elite',
     plan_tier: 'elite',
     plan: 'elite',
     is_pro: true,
     plan_name: 'Elite Intelligence',
-    plan_renewal_date: '2026-12-20T10:00:00Z',
+    plan_renewal_date: '2027-12-20T10:00:00Z',
     billing_history: [
       {
         id: 'tx_123456789',
@@ -117,18 +117,13 @@ assert.equal(paidEliteEntitlements.maxFileSizeMB, 49, 'Paid Elite user maxFileSi
 assert.equal(paidEliteEntitlements.maxBatchFiles, 150, 'Paid Elite user maxBatchFiles must be 150')
 assert.equal(paidEliteEntitlements.monthlyAiAllowance, 2500, 'Paid Elite user monthlyAiAllowance must be 2500')
 assert.equal(paidEliteEntitlements.totalStorageBytes, 10 * 1024 * 1024 * 1024, 'Paid Elite storage must be 10 GB')
-assert.equal(isFeatureAccessible('ask_ai', paidEliteTier), true, 'Paid Elite user can access Ask AI')
-assert.equal(isFeatureAccessible('semantic_search', paidEliteTier), true, 'Paid Elite user can access Semantic Search')
-assert.equal(isFeatureAccessible('biometric_vault', paidEliteTier), true, 'Paid Elite user can access Biometric Vault')
-assert.equal(isFeatureAccessible('priority_processing', paidEliteTier), true, 'Paid Elite user can access Priority Processing')
-assert.equal(isFeatureAccessible('basic_upload', paidEliteTier), true, 'Paid Elite user can access Basic Upload')
 console.log('PASS: Scenario 3 - Paid Elite user receives full Elite features and limits.\n')
 
-console.log('--- Test Scenario 4: Expired Manual Grant ---')
+console.log('--- Test Scenario 4: Expired Manual Grant & Expired Paid Renewal ---')
 const expiredManualUser = {
   id: 'usr_elite_expired_004',
   email: 'elite_expired@example.com',
-  user_metadata: {
+  app_metadata: {
     tier: 'elite',
     manual_grant: {
       is_manual: true,
@@ -137,12 +132,43 @@ const expiredManualUser = {
     },
   },
 }
-const expiredTier = getUserPlanTier(expiredManualUser)
-assert.equal(expiredTier, 'free', 'Expired manual grant must fall back to "free"')
-const expiredEntitlements = calculateUserEntitlements(expiredManualUser, 0)
-assert.equal(expiredEntitlements.tier, 'free', 'Expired user entitlements must be "free"')
-assert.equal(expiredEntitlements.isElite, false, 'Expired user isElite must be false')
-assert.equal(expiredEntitlements.isPro, false, 'Expired user isPro must be false')
-console.log('PASS: Scenario 4 - Expired manual grant falls back safely to Free Tier.\n')
+assert.equal(getUserPlanTier(expiredManualUser), 'free', 'Expired manual grant must fall back to "free"')
+assert.equal(calculateUserEntitlements(expiredManualUser, 0).tier, 'free')
+
+const expiredPaidUser = {
+  id: 'usr_pro_expired_005',
+  email: 'pro_expired@example.com',
+  app_metadata: {
+    tier: 'pro',
+    is_pro: true,
+    plan_renewal_date: '2024-01-01T00:00:00Z',
+  },
+}
+assert.equal(getUserPlanTier(expiredPaidUser), 'free', 'Expired paid subscription must fall back to "free"')
+console.log('PASS: Scenario 4 - Expired grants and paid subscriptions lose paid access.\n')
+
+console.log('--- Test Scenario 5: Client user_metadata Spoofing Rejected ---')
+const spoofedUser = {
+  id: 'usr_spoof_006',
+  email: 'attacker@example.com',
+  app_metadata: {},
+  user_metadata: {
+    tier: 'elite',
+    plan_tier: 'elite',
+    plan: 'elite',
+    is_pro: true,
+    additional_storage_bytes: 50 * 1024 * 1024 * 1024,
+    byok_gemini_key: 'AIzaSyFakeKey',
+    manual_grant: { is_manual: true, tier: 'elite', expires_at: null },
+  },
+}
+assert.equal(getUserPlanTier(spoofedUser), 'free', 'Spoofed user_metadata must never elevate tier')
+const spoofEnt = calculateUserEntitlements(spoofedUser, 0)
+assert.equal(spoofEnt.tier, 'free')
+assert.equal(spoofEnt.isPro, false)
+assert.equal(spoofEnt.isElite, false)
+assert.equal(spoofEnt.hasAiFeatures, false)
+assert.equal(spoofEnt.totalStorageBytes, 100 * 1024 * 1024)
+console.log('PASS: Scenario 5 - Client user_metadata privilege escalation completely blocked.\n')
 
 console.log('ALL SUBSCRIPTION ENTITLEMENT TESTS PASSED SUCCESSFULLY!')

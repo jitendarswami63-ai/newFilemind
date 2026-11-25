@@ -48,6 +48,13 @@ export {
 export async function generateAnswerWithProvider(
   options: ProviderGenerateOptions & { preferredProvider?: LLMProvider }
 ): Promise<ProviderGenerateResult> {
+  if (options.strictByok) {
+    if (!options.apiKey) {
+      throw new Error('BYOK Gemini API key is required for Free-tier AI access.')
+    }
+    return generateWithGemini(options)
+  }
+
   const primaryProvider = options.preferredProvider || getActiveProvider()
 
   if (primaryProvider === 'nvidia') {

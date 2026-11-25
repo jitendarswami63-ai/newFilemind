@@ -1,6 +1,6 @@
 import 'server-only'
 import { createClient as createSupabaseAdminClient } from '@supabase/supabase-js'
-import { PLAN_CONFIGS, PlanTier, formatBytes } from '@/lib/subscription/plans'
+import { PLAN_CONFIGS, PlanTier, formatBytes, getUserPlanTier } from '@/lib/subscription/plans'
 import type { AdminPaymentTransaction } from './types'
 
 export function getAdminClient() {
@@ -89,10 +89,9 @@ export async function getAdminOverviewStats(): Promise<AdminOverviewStats> {
         if (createdAt >= startOfToday) newUsersToday++
         if (createdAt >= startOfMonth) newUsersThisMonth++
 
-        const meta = u.user_metadata || {}
-        const tier = (meta.tier || meta.plan_tier || meta.plan || 'free').toLowerCase()
-        const isPro = meta.is_pro === true
-        const billingHistory = Array.isArray(meta.billing_history) ? meta.billing_history : []
+        const appMeta = u.app_metadata || {}
+        const tier = getUserPlanTier({ app_metadata: appMeta })
+        const billingHistory = Array.isArray(appMeta.billing_history) ? appMeta.billing_history : []
 
         for (const tx of billingHistory) {
           if (tx.status === 'paid' || !tx.status) {
@@ -110,14 +109,14 @@ export async function getAdminOverviewStats(): Promise<AdminOverviewStats> {
 
         if (tier === 'elite') {
           eliteUsers++
-          if (hasPaidSub && !meta.manual_grant) {
+          if (hasPaidSub && !appMeta.manual_grant) {
             paidEliteUsers++
-          } else if (hasPaidSub && meta.manual_grant) {
+          } else if (hasPaidSub && appMeta.manual_grant) {
             paidEliteUsers++
           } else {
             manualEliteUsers++
           }
-        } else if (tier === 'pro' || isPro) {
+        } else if (tier === 'pro') {
           proUsers++
           if (hasPaidSub) {
             paidProUsers++
@@ -128,8 +127,8 @@ export async function getAdminOverviewStats(): Promise<AdminOverviewStats> {
           freeUsers++
         }
 
-        if (meta.ai_usage && typeof meta.ai_usage.count === 'number') {
-          totalAiQueries += meta.ai_usage.count
+        if (appMeta.ai_usage && typeof appMeta.ai_usage.count === 'number') {
+          totalAiQueries += appMeta.ai_usage.count
         }
       }
     }
@@ -314,17 +313,16 @@ export async function getAdminUsersList(filter: AdminUsersFilter = {}) {
 
   if (filter.tier && filter.tier !== 'all') {
     users = users.filter((u) => {
-      const meta = u.user_metadata || {}
-      const tier = (meta.tier || meta.plan_tier || meta.plan || 'free').toLowerCase()
+      const tier = getUserPlanTier({ app_metadata: u.app_metadata })
       if (filter.tier === 'elite') return tier === 'elite'
-      if (filter.tier === 'pro') return tier === 'pro' || meta.is_pro === true
-      return tier === 'free' && !meta.is_pro
+      if (filter.tier === 'pro') return tier === 'pro'
+      return tier === 'free'
     })
   }
 
   if (filter.status && filter.status !== 'all') {
     users = users.filter((u) => {
-      const isSuspended = Boolean(u.user_metadata?.is_suspended)
+      const isSuspended = Boolean(u.app_metadata?.is_suspended)
       if (filter.status === 'suspended') return isSuspended
       return !isSuspended
     })
@@ -337,10 +335,8 @@ export async function getAdminUsersList(filter: AdminUsersFilter = {}) {
 
   const items: AdminUserListItem[] = paginatedUsers.map((u) => {
     const meta = u.user_metadata || {}
-    let tier: PlanTier = 'free'
-    const rawTier = (meta.tier || meta.plan_tier || meta.plan || '').toLowerCase()
-    if (rawTier === 'elite') tier = 'elite'
-    else if (rawTier === 'pro' || meta.is_pro === true) tier = 'pro'
+    const appMeta = u.app_metadata || {}
+    const tier = getUserPlanTier({ app_metadata: appMeta })
 
     return {
       id: u.id,
@@ -348,15 +344,15 @@ export async function getAdminUsersList(filter: AdminUsersFilter = {}) {
       fullName: meta.full_name || meta.name || 'Anonymous User',
       tier,
       planName: PLAN_CONFIGS[tier]?.name || 'Free Tier',
-      isManualGrant: Boolean(meta.manual_grant),
-      isSuspended: Boolean(meta.is_suspended),
+      isManualGrant: Boolean(appMeta.manual_grant),
+      isSuspended: Boolean(appMeta.is_suspended),
       emailConfirmed: Boolean(u.email_confirmed_at),
       createdAt: u.created_at,
       lastSignInAt: u.last_sign_in_at || null,
       totalDocuments: 0,
       totalStorageBytes: 0,
       totalStorageFormatted: '0 B',
-      aiQueriesCount: Number(meta.ai_usage?.count) || 0,
+      aiQueriesCount: Number(appMeta.ai_usage?.count) || 0,
     }
   })
 
@@ -379,11 +375,9 @@ export async function getAdminUserDetail(userId: string) {
 
   const u = userData.user
   const meta = u.user_metadata || {}
+  const appMeta = u.app_metadata || {}
 
-  let tier: PlanTier = 'free'
-  const rawTier = (meta.tier || meta.plan_tier || meta.plan || '').toLowerCase()
-  if (rawTier === 'elite') tier = 'elite'
-  else if (rawTier === 'pro' || meta.is_pro === true) tier = 'pro'
+  const tier: PlanTier = getUserPlanTier({ app_metadata: appMeta })
 
   let totalDocs = 0
   let totalStorageBytes = 0
@@ -432,8 +426,8 @@ export async function getAdminUserDetail(userId: string) {
     if (grants && grants.length > 0) grantHistory = grants
   } catch {}
 
-  if (grantHistory.length === 0 && meta.manual_grant) {
-    const mg = meta.manual_grant
+  if (grantHistory.length === 0 && appMeta.manual_grant) {
+    const mg = appMeta.manual_grant
     grantHistory = [
       {
         id: `grant_${userId}`,
@@ -452,7 +446,7 @@ export async function getAdminUserDetail(userId: string) {
   }
 
   const plan = PLAN_CONFIGS[tier]
-  const additionalStorageBytes = Number(meta.additional_storage_bytes) || 0
+  const additionalStorageBytes = Number(appMeta.additional_storage_bytes) || 0
   const includedStorageBytes = plan.includedStorageBytes
   const storageLimitBytes = includedStorageBytes + additionalStorageBytes
   const storageLimitFormatted = formatBytes(storageLimitBytes)
@@ -466,20 +460,20 @@ export async function getAdminUserDetail(userId: string) {
     emailConfirmed: Boolean(u.email_confirmed_at),
     createdAt: u.created_at,
     lastSignInAt: u.last_sign_in_at || null,
-    isSuspended: Boolean(meta.is_suspended),
-    suspensionReason: meta.suspension_reason || null,
+    isSuspended: Boolean(appMeta.is_suspended),
+    suspensionReason: appMeta.suspension_reason || null,
     tier,
     plan,
     planName: plan.name,
-    manualGrant: meta.manual_grant || null,
-    billingHistory: Array.isArray(meta.billing_history) ? meta.billing_history : [],
-    purchasedStoragePacks: Array.isArray(meta.purchased_storage_packs) ? meta.purchased_storage_packs : [],
+    manualGrant: appMeta.manual_grant || null,
+    billingHistory: Array.isArray(appMeta.billing_history) ? appMeta.billing_history : [],
+    purchasedStoragePacks: Array.isArray(appMeta.purchased_storage_packs) ? appMeta.purchased_storage_packs : [],
     additionalStorageBytes,
     additionalStorageFormatted,
     includedStorageBytes,
     includedStorageFormatted,
-    aiQueriesCount: Number(meta.ai_usage?.count) || 0,
-    aiUsageCount: Number(meta.ai_usage?.count) || 0,
+    aiQueriesCount: Number(appMeta.ai_usage?.count) || 0,
+    aiUsageCount: Number(appMeta.ai_usage?.count) || 0,
     totalDocuments: totalDocs,
     documentsCount: totalDocs,
     totalStorageBytes,
@@ -492,7 +486,7 @@ export async function getAdminUserDetail(userId: string) {
     documents: recentDocuments,
     grantHistory,
     userMetadata: meta,
-    metadata: meta,
+    metadata: { ...meta, ...appMeta, byok_gemini_key: Boolean(appMeta.byok_configured || appMeta.byok_gemini_key) },
   }
 }
 
@@ -505,9 +499,10 @@ export async function getAllAdminPayments(): Promise<AdminPaymentTransaction[]> 
 
   for (const u of usersData.users) {
     const meta = u.user_metadata || {}
+    const appMeta = u.app_metadata || {}
     const email = u.email || 'N/A'
     const name = meta.full_name || meta.name || 'Anonymous User'
-    const history = Array.isArray(meta.billing_history) ? meta.billing_history : []
+    const history = Array.isArray(appMeta.billing_history) ? appMeta.billing_history : []
 
     for (const item of history) {
       transactions.push({
@@ -550,11 +545,11 @@ export async function updateUserAccountStatus(params: {
     throw new Error('Target user not found.')
   }
 
-  const currentMeta = userData.user.user_metadata || {}
+  const currentAppMeta = userData.user.app_metadata || {}
   const isSuspended = action === 'suspend'
 
-  const updatedMeta = {
-    ...currentMeta,
+  const updatedAppMeta = {
+    ...currentAppMeta,
     is_suspended: isSuspended,
     suspension_reason: isSuspended ? (reason || 'Administrative suspension') : null,
     suspension_updated_at: new Date().toISOString(),
@@ -562,7 +557,7 @@ export async function updateUserAccountStatus(params: {
   }
 
   const { error: updateErr } = await admin.auth.admin.updateUserById(targetUserId, {
-    user_metadata: updatedMeta,
+    app_metadata: updatedAppMeta,
   })
 
   if (updateErr) {
