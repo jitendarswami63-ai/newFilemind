@@ -219,6 +219,25 @@
    git revert -m 1 HEAD
    git push origin main
    ```
-   *(Because `scripts/migrate-subscriptions-to-app-metadata.mjs` only adds `app_metadata`, wait: note that `--apply` also strips legacy entitlement keys from `user_metadata`. If rolling back to old code that read `user_metadata`, restore from the pre-migration backup JSON or re-save the 6 active users via Admin Control Center.)*
-2. **Database Rollback:**
-   - Drop `public.published_website_content`, `public.user_subscriptions`, `public.verified_payments` if needed (non-destructive to `documents`/`profiles`/`auth.users`).
+
+2. **Subscription Backfill Rollback:**
+   When `--apply` runs, `scripts/migrate-subscriptions-to-app-metadata.mjs` automatically writes a pre-backfill snapshot (`backups/pre_backfill_<timestamp>.json`). To restore original `user_metadata` and `app_metadata` before rolling back code:
+   ```bash
+   # Preview restore:
+   node scripts/migrate-subscriptions-to-app-metadata.mjs --restore=backups/pre_backfill_<timestamp>.json
+   # Apply restore:
+   node scripts/migrate-subscriptions-to-app-metadata.mjs --restore=backups/pre_backfill_<timestamp>.json --apply
+   ```
+
+3. **Database Migration Rollback (Supabase SQL Editor — non-destructive to core user tables):**
+   ```sql
+   -- Rollback Migrations 17, 16, 15, and 10 if needed:
+   DROP VIEW IF EXISTS public.published_website_content;
+   DROP TABLE IF EXISTS public.verified_payments;
+   DROP TABLE IF EXISTS public.user_subscriptions;
+   DROP TABLE IF EXISTS public.website_content;
+   DROP TABLE IF EXISTS public.admin_subscription_grants;
+   DROP TABLE IF EXISTS public.admin_user_activity;
+   DROP TABLE IF EXISTS public.admin_audit_logs;
+   ```
+   *(All core application tables — `profiles`, `documents`, `document_pages`, `document_chunks`, `document_shares`, `biometric_credentials`, `biometric_leases` — remain completely untouched.)*
