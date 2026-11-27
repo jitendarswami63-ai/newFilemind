@@ -41,7 +41,7 @@ export async function POST(
 
   const { data: doc, error: docError } = await supabase
     .from('documents')
-    .select('id, status, embedding_status, embedding_locked_at, updated_at')
+    .select('id, status, embedding_status, embedding_locked_at, embedding_error, updated_at')
     .eq('id', id)
     .eq('user_id', user.id)
     .single()
@@ -69,12 +69,15 @@ export async function POST(
       }
     }
     if (doc.embedding_status === 'processing' && !doc.embedding_locked_at && doc.updated_at) {
-      const cooldownElapsed = Date.now() - new Date(doc.updated_at).getTime()
-      if (cooldownElapsed < 60_000) {
-        return NextResponse.json({
-          success: true,
-          cooldownRemainingMs: 60_000 - cooldownElapsed,
-        })
+      const needsRateCooldown = /cooling down|rate limit|65s|tpm/i.test(doc.embedding_error || '')
+      if (needsRateCooldown) {
+        const cooldownElapsed = Date.now() - new Date(doc.updated_at).getTime()
+        if (cooldownElapsed < 60_000) {
+          return NextResponse.json({
+            success: true,
+            cooldownRemainingMs: 60_000 - cooldownElapsed,
+          })
+        }
       }
     }
   } else {

@@ -2,6 +2,9 @@ import type { LLMProvider } from './types.ts'
 
 export const DEFAULT_NVIDIA_MODEL = 'nvidia/nemotron-3.5-lightning-30b-a3b'
 export const NVIDIA_NIM_BASE_URL = 'https://integrate.api.nvidia.com/v1'
+export const DEFAULT_NVIDIA_EMBEDDING_MODEL = 'nvidia/nemotron-3.5-embed-1b'
+export const NVIDIA_EMBEDDING_BATCH_SIZE = 25
+export const GEMINI_EMBEDDING_MODEL_DEFAULT = 'gemini-embedding-2'
 
 export const CANDIDATE_NVIDIA_MODELS = [
   DEFAULT_NVIDIA_MODEL,
@@ -48,6 +51,31 @@ export function getActiveProvider(): LLMProvider {
     return 'nvidia'
   }
   return 'gemini'
+}
+
+export type EmbeddingProvider = 'nvidia' | 'gemini'
+
+export function getNvidiaEmbeddingModelName(): string {
+  return (process.env.NVIDIA_EMBEDDING_MODEL || DEFAULT_NVIDIA_EMBEDDING_MODEL).trim() || DEFAULT_NVIDIA_EMBEDDING_MODEL
+}
+
+/**
+ * Selects the vault-wide embedding provider. Defaults to NVIDIA NIM (`nemotron-3.5-embed-1b`, 768-d)
+ * whenever NVIDIA_API_KEY is configured unless EMBEDDING_PROVIDER is explicitly set to 'gemini'.
+ */
+export function getActiveEmbeddingProvider(): EmbeddingProvider {
+  const configured = (process.env.EMBEDDING_PROVIDER || '').trim().toLowerCase()
+  if (configured === 'gemini') {
+    return 'gemini'
+  }
+  if (configured === 'nvidia' || configured === 'nvidia-nim' || configured === 'nim') {
+    return 'nvidia'
+  }
+  return isNvidiaConfigured() ? 'nvidia' : 'gemini'
+}
+
+export function getActiveEmbeddingModelName(geminiModel: string = GEMINI_EMBEDDING_MODEL_DEFAULT): string {
+  return getActiveEmbeddingProvider() === 'nvidia' ? getNvidiaEmbeddingModelName() : geminiModel
 }
 
 /**

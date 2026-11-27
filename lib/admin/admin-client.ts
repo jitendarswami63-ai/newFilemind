@@ -13,10 +13,13 @@ export async function checkIsAdminClient(email?: string | null): Promise<boolean
   if (typeof window !== 'undefined') {
     try {
       const stored = sessionStorage.getItem(`filemind_admin_${normalizedEmail}`)
-      if (stored !== null) {
+      if (stored === 'true') {
         cachedEmail = normalizedEmail
-        cachedIsAdmin = stored === 'true'
-        return cachedIsAdmin
+        cachedIsAdmin = true
+        return true
+      }
+      if (stored === 'false') {
+        sessionStorage.removeItem(`filemind_admin_${normalizedEmail}`)
       }
     } catch {}
   }
@@ -27,7 +30,7 @@ export async function checkIsAdminClient(email?: string | null): Promise<boolean
 
   inFlightAdminPromise = (async () => {
     try {
-      const res = await fetch('/api/admin/check')
+      const res = await fetch('/api/admin/check', { cache: 'no-store' })
       if (res.ok) {
         const data = await res.json()
         const isAdmin = Boolean(data?.isAdmin)
@@ -35,7 +38,11 @@ export async function checkIsAdminClient(email?: string | null): Promise<boolean
         cachedIsAdmin = isAdmin
         if (typeof window !== 'undefined') {
           try {
-            sessionStorage.setItem(`filemind_admin_${normalizedEmail}`, String(isAdmin))
+            if (isAdmin) {
+              sessionStorage.setItem(`filemind_admin_${normalizedEmail}`, 'true')
+            } else {
+              sessionStorage.removeItem(`filemind_admin_${normalizedEmail}`)
+            }
           } catch {}
         }
         return isAdmin

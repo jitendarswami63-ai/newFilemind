@@ -91,20 +91,25 @@ async function handleCronWorker(request: Request) {
   // Resume up to 1 cooled-down or stale-locked embedding wave if execution budget remains.
   if (Date.now() - startTime < 35_000) {
     try {
-      const sixtyFiveSecAgoIso = new Date(Date.now() - 65_000).toISOString()
+      const fiveSecAgoIso = new Date(Date.now() - 5_000).toISOString()
       const threeMinutesAgoIso = new Date(Date.now() - 3 * 60 * 1000).toISOString()
 
       const { data: stalledEmbeddings } = await serviceClient
         .from('documents')
-        .select('id, user_id, embedding_locked_at, updated_at')
+        .select('id, user_id, embedding_locked_at, embedding_error, updated_at')
         .eq('status', 'completed')
         .eq('embedding_status', 'processing')
         .or(`embedding_locked_at.is.null,embedding_locked_at.lt.${threeMinutesAgoIso}`)
-        .lt('updated_at', sixtyFiveSecAgoIso)
+        .lt('updated_at', fiveSecAgoIso)
         .order('updated_at', { ascending: true })
-        .limit(1)
+        .limit(5)
 
-      const targetDoc = stalledEmbeddings?.[0]
+      const nowMs = Date.now()
+      const targetDoc = (stalledEmbeddings || []).find((row) => {
+        const needsRateCooldown = /cooling down|rate limit|65s|tpm/i.test(row.embedding_error || '')
+        if (!needsRateCooldown) return true
+        return row.updated_at ? nowMs - new Date(row.updated_at).getTime() >= 65_000 : true
+      })
       if (targetDoc?.id) {
         const waveStartTime = Date.now()
         let ownerByok: string | undefined

@@ -203,8 +203,10 @@ export function PDFViewer({
           const lockExpired =
             !data.embedding_locked_at ||
             nowMs - new Date(data.embedding_locked_at).getTime() >= 2 * 60 * 1000
-          const cooldownAge = data.updated_at ? nowMs - new Date(data.updated_at).getTime() : 65_000
-          if (lockExpired && cooldownAge >= 65_000 && nowMs - lastEmbedResumeAt >= 65_000) {
+          const needsRateCooldown = /cooling down|rate limit|65s|tpm/i.test(data.embedding_error || '')
+          const requiredGapMs = needsRateCooldown ? 65_000 : 3_000
+          const cooldownAge = data.updated_at ? nowMs - new Date(data.updated_at).getTime() : requiredGapMs
+          if (lockExpired && cooldownAge >= requiredGapMs && nowMs - lastEmbedResumeAt >= requiredGapMs) {
             lastEmbedResumeAt = nowMs
             fetch(`/api/documents/${documentId}/reindex?resume=true`, { method: 'POST' }).catch(() => {})
           }

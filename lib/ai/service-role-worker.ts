@@ -456,9 +456,9 @@ export async function acquireIndexingLock(
 
 export async function getEmbeddedChunkCheckpoints(
   documentId: string
-): Promise<Map<number, { content_hash: string; embedding: string }>> {
+): Promise<Map<number, { content_hash: string }>> {
   const client = getServiceRoleClient()
-  const embeddedMap = new Map<number, { content_hash: string; embedding: string }>()
+  const embeddedMap = new Map<number, { content_hash: string }>()
   const pageSize = 1000
   let from = 0
 
@@ -466,7 +466,7 @@ export async function getEmbeddedChunkCheckpoints(
     const to = from + pageSize - 1
     const { data, error } = await client
       .from('document_chunks')
-      .select('chunk_index, content_hash, embedding')
+      .select('chunk_index, content_hash')
       .eq('document_id', documentId)
       .not('embedding', 'is', null)
       .order('chunk_index', { ascending: true })
@@ -476,13 +476,10 @@ export async function getEmbeddedChunkCheckpoints(
       break
     }
 
-    for (const row of data as Array<{ chunk_index: number; content_hash: string; embedding: unknown }>) {
-      if (row.embedding) {
-        embeddedMap.set(row.chunk_index, {
-          content_hash: row.content_hash,
-          embedding: typeof row.embedding === 'string' ? row.embedding : JSON.stringify(row.embedding),
-        })
-      }
+    for (const row of data as Array<{ chunk_index: number; content_hash: string }>) {
+      embeddedMap.set(row.chunk_index, {
+        content_hash: row.content_hash,
+      })
     }
 
     if (data.length < pageSize) {
@@ -514,7 +511,7 @@ export async function saveEmbeddedChunkWave(
     return false
   }
 
-  const UPSERT_BATCH = 25
+  const UPSERT_BATCH = 50
   for (let i = 0; i < chunks.length; i += UPSERT_BATCH) {
     const batch = chunks.slice(i, i + UPSERT_BATCH).map((c) => ({
       document_id: documentId,

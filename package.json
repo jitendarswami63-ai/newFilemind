@@ -3,9 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "next dev --webpack",
+    "dev": "node --max-http-header-size=65536 node_modules/next/dist/bin/next dev --webpack",
     "build": "next build",
-    "start": "next start",
+    "start": "node --max-http-header-size=65536 node_modules/next/dist/bin/next start",
     "lint": "eslint",
     "test": "node tests/test_bulk_upload_suite.mjs && node tests/test_optimization_suite.js && node tests/test_hybrid_search_relevance.mjs && node tests/test_ask_ai_suite.mjs && node tests/test_pdf_limits_suite.mjs && node tests/test_pdf_splitting_suite.mjs && node tests/test_hybrid_pdf_pipeline.mjs && node tests/test_ask_ai_bugfixes_suite.mjs && node tests/test_ask_ai_rootcause_fixes.mjs && node tests/test_conversation_persistence_suite.mjs && node tests/test_deepgram_speech_suite.mjs && node tests/test_provider_evaluation_suite.mjs && node tests/test_vault_mfa_suite.mjs && node tests/test_biometric_vault_suite.mjs && node tests/test_redirect_verification.mjs && node tests/test_seo_verification.mjs",
     "test:bulk": "node tests/test_bulk_upload_suite.mjs",

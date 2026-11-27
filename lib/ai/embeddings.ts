@@ -2,6 +2,22 @@ import 'server-only'
 import { GoogleGenAI } from '@google/genai'
 import crypto from 'crypto'
 import { EMBEDDING_BATCH_SIZE } from '../constants.ts'
+import {
+  NVIDIA_NIM_BASE_URL,
+  DEFAULT_NVIDIA_EMBEDDING_MODEL,
+  NVIDIA_EMBEDDING_BATCH_SIZE,
+  getNvidiaEmbeddingModelName,
+  getActiveEmbeddingProvider,
+  getActiveEmbeddingModelName as resolveActiveEmbeddingModelName,
+  type EmbeddingProvider,
+} from './providers/provider-utils.ts'
+
+export {
+  DEFAULT_NVIDIA_EMBEDDING_MODEL,
+  NVIDIA_EMBEDDING_BATCH_SIZE,
+  getActiveEmbeddingProvider,
+  type EmbeddingProvider,
+}
 
 const rawEnvModel = process.env.GEMINI_EMBEDDING_MODEL
 const effectiveDefaultModel = (!rawEnvModel || rawEnvModel === 'text-embedding-004') ? 'gemini-embedding-2' : rawEnvModel
@@ -15,11 +31,16 @@ export const FALLBACK_EMBEDDING_MODELS = Array.from(
     ].filter((m) => m && m !== 'text-embedding-004' && m !== 'gemini-embedding-001')
   )
 )
+export const NVIDIA_EMBEDDING_MODEL = getNvidiaEmbeddingModelName()
 export const EMBEDDING_DIMENSION = 768
 export const CACHE_CAPACITY = 500
 export const CACHE_TTL_MS = 60 * 60 * 1000
 const BASE_DELAY_MS = 1000
 const MAX_CONCURRENT_EMBEDDINGS = 5
+
+export function getActiveEmbeddingModelName(): string {
+  return resolveActiveEmbeddingModelName(EMBEDDING_MODEL)
+}
 
 let geminiClient: GoogleGenAI | null = null
 
@@ -34,9 +55,10 @@ const inFlightQueryRequests = new Map<string, Promise<number[]>>()
 
 export function generateQueryCacheKey(query: string): string {
   const normalized = query.trim().toLowerCase().replace(/\s+/g, ' ')
+  const modelName = getActiveEmbeddingModelName()
   return crypto
     .createHash('sha256')
-    .update(`${normalized}:${EMBEDDING_MODEL}:${EMBEDDING_DIMENSION}:v1`)
+    .update(`${normalized}:${modelName}:${EMBEDDING_DIMENSION}:v1`)
     .digest('hex')
 }
 
@@ -258,6 +280,103 @@ async function callEmbedWithRetry(formattedText: string, apiKeyOverride?: string
   )
 }
 
+async function callNvidiaEmbedBatchWithRetry(
+  formattedTexts: string[],
+  inputType: 'passage' | 'query'
+): Promise<number[][]> {
+  if (formattedTexts.length === 0) return []
+
+  const apiKey = (process.env.NVIDIA_API_KEY || process.env.NVIDIA_NIM_API_KEY || '').trim()
+  if (!apiKey) {
+    throw new Error('NVIDIA_API_KEY is not configured on the server for NVIDIA embeddings.')
+  }
+
+  const normalizedInputs = formattedTexts.map((t) => (t || '').trim() || 'empty')
+  let lastError: unknown = null
+
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      const response = await fetch(`${NVIDIA_NIM_BASE_URL}/embeddings`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          model: NVIDIA_EMBEDDING_MODEL,
+          input: normalizedInputs,
+          input_type: inputType,
+          encoding_format: 'float',
+          truncate: 'END',
+          dimensions: EMBEDDING_DIMENSION,
+        }),
+        signal: AbortSignal.timeout(30_000),
+      })
+
+      if (!response.ok) {
+        const errText = await response.text().catch(() => '')
+        const status = response.status
+        if (status === 401 || status === 403 || status === 400 || status === 404 || status === 422) {
+          throw new Error(`NVIDIA embedding error (${status}): ${errText.slice(0, 200)}`)
+        }
+        const retryAfterRaw = response.headers.get('retry-after')
+        const retryAfterSec = retryAfterRaw ? parseFloat(retryAfterRaw) : NaN
+        lastError = new Error(`NVIDIA embedding HTTP ${status}: ${errText.slice(0, 200)}`)
+        if (attempt < 2) {
+          const delayMs =
+            !Number.isNaN(retryAfterSec) && retryAfterSec > 0
+              ? Math.min(Math.ceil(retryAfterSec * 1000), 15_000)
+              : 500 * Math.pow(2, attempt) + Math.random() * 250
+          await new Promise((r) => setTimeout(r, delayMs))
+          continue
+        }
+        throw lastError
+      }
+
+      const json = (await response.json()) as {
+        data?: Array<{ index?: number; embedding?: number[] }>
+      }
+      const items = json?.data
+      if (!Array.isArray(items) || items.length !== normalizedInputs.length) {
+        throw new Error(
+          `NVIDIA batch embed (${NVIDIA_EMBEDDING_MODEL}) returned unexpected count: expected ${normalizedInputs.length}, got ${items?.length ?? 0}`
+        )
+      }
+
+      const ordered = [...items].sort((a, b) => (a.index ?? 0) - (b.index ?? 0))
+      return ordered.map((item, idx) => {
+        if (!item?.embedding) {
+          throw new Error(`Missing NVIDIA embedding vector at index ${idx}`)
+        }
+        return validateEmbeddingVector(item.embedding)
+      })
+    } catch (err: unknown) {
+      lastError = err
+      const msg = err instanceof Error ? err.message : String(err)
+      if (
+        msg.includes('(401)') ||
+        msg.includes('(403)') ||
+        msg.includes('(400)') ||
+        msg.includes('(404)') ||
+        msg.includes('(422)')
+      ) {
+        throw err
+      }
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 400 * Math.pow(2, attempt) + Math.random() * 200))
+        continue
+      }
+    }
+  }
+
+  throw new Error(
+    `Failed to generate NVIDIA embeddings (${NVIDIA_EMBEDDING_MODEL}): ${
+      lastError instanceof Error ? lastError.message : 'Unknown error'
+    }`
+  )
+}
+
 export async function embedDocumentChunk(
   chunkText: string,
   documentTitle?: string | null,
@@ -265,6 +384,10 @@ export async function embedDocumentChunk(
 ): Promise<number[]> {
   const titleFormatted = documentTitle && documentTitle.trim().length > 0 ? documentTitle.trim() : 'none'
   const formattedInput = `title: ${titleFormatted} | text: ${chunkText.trim()}`
+  if (getActiveEmbeddingProvider() === 'nvidia') {
+    const [vec] = await callNvidiaEmbedBatchWithRetry([formattedInput], 'passage')
+    return vec
+  }
   return await callEmbedWithRetry(formattedInput, apiKeyOverride)
 }
 
@@ -281,15 +404,21 @@ export async function embedSearchQuery(queryText: string, apiKeyOverride?: strin
     if (cached) {
       return cached
     }
-  } catch {} if (cacheKey && inFlightQueryRequests.has(cacheKey)) {
+  } catch {}
+  if (cacheKey && inFlightQueryRequests.has(cacheKey)) {
     return await inFlightQueryRequests.get(cacheKey)!
   }
 
-  const formattedQuery = `task: search result | query: ${cleanQuery}`
+  const provider = getActiveEmbeddingProvider()
+  const formattedQuery =
+    provider === 'nvidia' ? cleanQuery : `task: search result | query: ${cleanQuery}`
 
   const embeddingPromise = (async () => {
     try {
-      const vector = await callEmbedWithRetry(formattedQuery, apiKeyOverride)
+      const vector =
+        provider === 'nvidia'
+          ? (await callNvidiaEmbedBatchWithRetry([formattedQuery], 'query'))[0]
+          : await callEmbedWithRetry(formattedQuery, apiKeyOverride)
       if (cacheKey) {
         setCachedQueryEmbedding(cacheKey, vector)
       }
@@ -383,15 +512,52 @@ export async function embedChunksConcurrently(
   if (chunks.length === 0) return results
 
   const titleFormatted = documentTitle && documentTitle.trim().length > 0 ? documentTitle.trim() : 'none'
+  const provider = getActiveEmbeddingProvider()
+  const batchSize = provider === 'nvidia' ? NVIDIA_EMBEDDING_BATCH_SIZE : EMBEDDING_BATCH_SIZE
 
   const batches: Array<Array<{ chunk_index: number; content: string }>> = []
-  for (let i = 0; i < chunks.length; i += EMBEDDING_BATCH_SIZE) {
-    batches.push(chunks.slice(i, i + EMBEDDING_BATCH_SIZE))
+  for (let i = 0; i < chunks.length; i += batchSize) {
+    batches.push(chunks.slice(i, i + batchSize))
   }
 
   const batchQueue = [...batches]
 
-  const concurrencyLimit = batchQueue.length > 8 ? 1 : Math.min(MAX_CONCURRENT_EMBEDDINGS, batchQueue.length)
+  const concurrencyLimit =
+    provider === 'nvidia'
+      ? Math.min(3, batchQueue.length)
+      : batchQueue.length > 8
+        ? 1
+        : Math.min(MAX_CONCURRENT_EMBEDDINGS, batchQueue.length)
+
+  const embedBatchRecursive = async (
+    items: Array<{ chunk_index: number; content: string }>
+  ): Promise<void> => {
+    const formattedInputs = items.map((item) => `title: ${titleFormatted} | text: ${item.content.trim()}`)
+    try {
+      const vectors =
+        provider === 'nvidia'
+          ? await callNvidiaEmbedBatchWithRetry(formattedInputs, 'passage')
+          : await callEmbedBatchWithRetry(formattedInputs, apiKeyOverride)
+      for (let i = 0; i < items.length; i++) {
+        results.set(items[i].chunk_index, vectors[i])
+      }
+    } catch (batchErr: unknown) {
+      if (provider === 'gemini' && isQuotaExhaustedError(batchErr)) {
+        throw batchErr
+      }
+      if (items.length <= 1) {
+        throw batchErr
+      }
+      const mid = Math.ceil(items.length / 2)
+      console.warn(
+        `[Embedding] Batch of ${items.length} chunks (${provider}) encountered error, bisecting into ${mid} + ${items.length - mid}:`,
+        batchErr instanceof Error ? batchErr.message : batchErr
+      )
+      await embedBatchRecursive(items.slice(0, mid))
+      await embedBatchRecursive(items.slice(mid))
+    }
+  }
+
   const workers = Array.from(
     { length: concurrencyLimit },
     async () => {
@@ -399,30 +565,11 @@ export async function embedChunksConcurrently(
         const batch = batchQueue.shift()
         if (!batch) break
 
-        const formattedInputs = batch.map((item) => `title: ${titleFormatted} | text: ${item.content.trim()}`)
+        await embedBatchRecursive(batch)
 
-        try {
-          const vectors = await callEmbedBatchWithRetry(formattedInputs, apiKeyOverride)
-          for (let i = 0; i < batch.length; i++) {
-            results.set(batch[i].chunk_index, vectors[i])
-          }
-
-          if (batchQueue.length > 0) {
-            const pacingDelay = batchQueue.length > 4 ? 1200 : 400
-            await new Promise((r) => setTimeout(r, pacingDelay))
-          }
-        } catch (batchErr: unknown) {
-          if (isQuotaExhaustedError(batchErr)) {
-            throw batchErr
-          }
-          console.warn(
-            `[Embedding] Batch embedding of ${batch.length} chunks encountered error, falling back to sequential item embedding:`,
-            batchErr instanceof Error ? batchErr.message : batchErr
-          )
-          for (const item of batch) {
-            const singleVector = await embedDocumentChunk(item.content, documentTitle, apiKeyOverride)
-            results.set(item.chunk_index, singleVector)
-          }
+        if (provider === 'gemini' && batchQueue.length > 0) {
+          const pacingDelay = batchQueue.length > 4 ? 900 : 350
+          await new Promise((r) => setTimeout(r, pacingDelay))
         }
       }
     }

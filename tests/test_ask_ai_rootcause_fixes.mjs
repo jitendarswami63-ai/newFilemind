@@ -12,15 +12,23 @@ import {
 import {
   CANDIDATE_NVIDIA_MODELS,
   DEFAULT_NVIDIA_MODEL,
+  DEFAULT_NVIDIA_EMBEDDING_MODEL,
+  getActiveEmbeddingProvider,
+  getActiveEmbeddingModelName,
   normalizeNvidiaModel,
 } from '../lib/ai/providers/provider-utils.ts'
 import { verifyCitationsAgainstEvidence } from '../lib/ai/citation-verifier.ts'
 import { estimateChunkTokens } from '../lib/ai/chunker.ts'
 import { computeSegmentPlan, expandOcrSegments } from '../lib/ai/pdf-splitter.ts'
 import {
+  DEFAULT_SEMANTIC_SIMILARITY_THRESHOLD,
+  NVIDIA_SEMANTIC_SIMILARITY_THRESHOLD,
+  NVIDIA_RELAXED_SIMILARITY_THRESHOLD,
   containsWholeToken,
   createBoundedSnippet,
   fuseAndFilterSearchResults,
+  isVideoDocument,
+  isVideoSearchQuery,
 } from '../lib/search/search-fusion.ts'
 
 console.log('====================================================')
@@ -239,6 +247,107 @@ test('Scenario 14: Search fusion does not award Exact Match boost to substring h
 
   const snippet = createBoundedSnippet(attendanceDoc.content, 'dance video', 200)
   assert.ok(!snippet.includes('signing the attendance sheet'), 'Snippet must not jump to substring "atten-dance"')
+})
+
+test('Scenario 15: Video queries and video media documents consistently return no search results', () => {
+  assert.equal(isVideoSearchQuery('video'), true)
+  assert.equal(isVideoSearchQuery('vedio'), true)
+  assert.equal(isVideoSearchQuery('dance video'), true)
+  assert.equal(isVideoSearchQuery('show me my dance vedio'), true)
+  assert.equal(isVideoSearchQuery('WhatsApp Video 2026.mp4'), true)
+  assert.equal(isVideoSearchQuery('evidence report'), false)
+  assert.equal(isVideoSearchQuery('Ravi notes'), false)
+
+  assert.equal(isVideoDocument('Video', 'Screen Recording.mp4'), true)
+  assert.equal(isVideoDocument('Other', 'clip.mov'), true)
+  assert.equal(isVideoDocument('Textbook', 'lecture.pdf'), false)
+
+  const presentationHit = {
+    chunk_id: 'pres-12',
+    document_id: 'doc-pres',
+    filename: 'FileMind_Project_Presentation_Final.pdf',
+    doc_category: 'Presentation',
+    page_start: 12,
+    page_end: 12,
+    content: 'Live demo: Semantic search & snippet matching.',
+    similarity: 0.661,
+  }
+  const mp4Hit = {
+    chunk_id: 'filemeta_vid1',
+    document_id: 'doc-vid1',
+    filename: 'Screen Recording 2026-07-24 000405.mp4',
+    doc_category: 'Video',
+    page_start: 1,
+    page_end: 1,
+    content: 'Video file: Screen Recording 2026-07-24 000405.mp4',
+    rank_score: 0.9,
+    is_exact_match: true,
+  }
+
+  assert.equal(fuseAndFilterSearchResults([presentationHit], [], 'video').length, 0)
+  assert.equal(fuseAndFilterSearchResults([presentationHit], [], 'vedio').length, 0)
+  assert.equal(fuseAndFilterSearchResults([presentationHit], [], 'dance video').length, 0)
+  assert.equal(fuseAndFilterSearchResults([], [mp4Hit], 'Screen Recording').length, 0)
+})
+
+test('Scenario 16: Active embedding provider defaults to NVIDIA nemotron-3.5-embed-1b when NVIDIA_API_KEY is configured and respects EMBEDDING_PROVIDER override', () => {
+  const prevKey = process.env.NVIDIA_API_KEY
+  const prevOverride = process.env.EMBEDDING_PROVIDER
+  try {
+    delete process.env.EMBEDDING_PROVIDER
+    process.env.NVIDIA_API_KEY = 'nvapi-test-key'
+    assert.equal(getActiveEmbeddingProvider(), 'nvidia')
+    assert.equal(getActiveEmbeddingModelName(), DEFAULT_NVIDIA_EMBEDDING_MODEL)
+
+    process.env.EMBEDDING_PROVIDER = 'gemini'
+    assert.equal(getActiveEmbeddingProvider(), 'gemini')
+    assert.equal(getActiveEmbeddingModelName(), 'gemini-embedding-2')
+
+    delete process.env.EMBEDDING_PROVIDER
+    delete process.env.NVIDIA_API_KEY
+    delete process.env.NVIDIA_NIM_API_KEY
+    assert.equal(getActiveEmbeddingProvider(), 'gemini')
+  } finally {
+    if (prevKey !== undefined) process.env.NVIDIA_API_KEY = prevKey
+    else delete process.env.NVIDIA_API_KEY
+    if (prevOverride !== undefined) process.env.EMBEDDING_PROVIDER = prevOverride
+    else delete process.env.EMBEDDING_PROVIDER
+  }
+})
+
+test('Scenario 17: NVIDIA similarity threshold calibration preserves real semantic matches while rejecting noise', () => {
+  assert.equal(DEFAULT_SEMANTIC_SIMILARITY_THRESHOLD, 0.65)
+  assert.equal(NVIDIA_SEMANTIC_SIMILARITY_THRESHOLD, 0.32)
+  assert.equal(NVIDIA_RELAXED_SIMILARITY_THRESHOLD, 0.24)
+
+  const candidates = [
+    {
+      chunk_id: 'dsa-1',
+      document_id: 'doc-dsa',
+      filename: 'DSA unit 1.pdf',
+      doc_category: 'Textbook',
+      page_start: 1,
+      page_end: 1,
+      content: 'Data structure is a collection of elements.',
+      similarity: 0.4946,
+    },
+    {
+      chunk_id: 'noise-1',
+      document_id: 'doc-noise',
+      filename: 'Random.pdf',
+      doc_category: 'Other',
+      page_start: 5,
+      page_end: 5,
+      content: 'Irrelevant appendix page.',
+      similarity: 0.1005,
+    },
+  ]
+
+  const results = fuseAndFilterSearchResults(candidates, [], 'linear structures', {
+    minSimilarity: NVIDIA_SEMANTIC_SIMILARITY_THRESHOLD,
+  })
+  assert.equal(results.length, 1)
+  assert.equal(results[0].document_id, 'doc-dsa')
 })
 
 console.log(`\nTest Summary: ${passed} / ${total} passed`)

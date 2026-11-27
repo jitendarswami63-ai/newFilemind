@@ -1,6 +1,6 @@
 import 'server-only'
 import { SupabaseClient } from '@supabase/supabase-js'
-import { embedSearchQuery } from '@/lib/ai/embeddings'
+import { embedSearchQuery, getActiveEmbeddingProvider } from '@/lib/ai/embeddings'
 import { hasActiveBiometricLease } from '@/lib/auth/webauthn'
 import {
   SearchResultItem,
@@ -8,8 +8,12 @@ import {
   SemanticCandidate,
   LexicalCandidate,
   DEFAULT_SEMANTIC_SIMILARITY_THRESHOLD,
+  NVIDIA_SEMANTIC_SIMILARITY_THRESHOLD,
+  NVIDIA_RELAXED_SIMILARITY_THRESHOLD,
   CANDIDATE_LIMIT,
   containsWholeToken,
+  isVideoDocument,
+  isVideoSearchQuery,
   fuseAndFilterSearchResults,
 } from './search-fusion'
 import {
@@ -94,7 +98,7 @@ async function fetchExplicitPageCandidates(
         .eq('id', filterDocId)
         .maybeSingle()
 
-      if (!docInfo || docInfo.status !== 'completed') {
+      if (!docInfo || docInfo.status !== 'completed' || isVideoDocument(docInfo.doc_category, docInfo.filename)) {
         return []
       }
       targetDoc = {
@@ -128,6 +132,9 @@ async function fetchExplicitPageCandidates(
             | { id: string; filename: string; doc_category?: string; updated_at?: string }
             | Array<{ id: string; filename: string; doc_category?: string; updated_at?: string }>
           const docMeta = Array.isArray(rawDoc) ? rawDoc[0] : rawDoc
+          if (isVideoDocument(docMeta?.doc_category, docMeta?.filename)) {
+            return null
+          }
           const lowerText = ((r.extracted_text as string) || '').toLowerCase()
           const lowerName = (docMeta?.filename || '').toLowerCase()
           const kwScore = keywords.reduce(
@@ -137,7 +144,7 @@ async function fetchExplicitPageCandidates(
           const updatedAtMs = docMeta?.updated_at ? Date.parse(docMeta.updated_at) || 0 : 0
           return { docMeta, kwScore, updatedAtMs }
         })
-        .filter((item) => Boolean(item.docMeta?.id))
+        .filter((item): item is { docMeta: { id: string; filename: string; doc_category?: string; updated_at?: string }; kwScore: number; updatedAtMs: number } => Boolean(item && item.docMeta?.id))
         .sort((a, b) => b.kwScore - a.kwScore || b.updatedAtMs - a.updatedAtMs)
 
       if (scoredHits.length > 0 && scoredHits[0].docMeta) {
@@ -364,6 +371,7 @@ async function fetchDocumentPagesLexicalCandidates(
   return Array.from(collected.values())
     .flatMap((row, idx) => {
       const docMeta = Array.isArray(row.documents) ? row.documents[0] : row.documents
+      if (isVideoDocument(docMeta?.doc_category, docMeta?.filename)) return []
       const text = row.extracted_text || ''
       if (!text.trim()) return []
 
@@ -421,7 +429,7 @@ async function fetchDocumentMetadataKeywordCandidates(
     .select('id, filename, doc_category, tags, page_count, extracted_data, is_locked')
     .eq('status', 'completed')
     .or(orClauses)
-    .limit(Math.max(limit * 2, 16))
+    .limit(Math.max(limit * 3, 24))
 
   if (filterDocId) {
     metaQuery = metaQuery.eq('id', filterDocId)
@@ -436,6 +444,7 @@ async function fetchDocumentMetadataKeywordCandidates(
   const candidates: LexicalCandidate[] = []
   for (const rawDoc of docs as Array<DocumentMetadataRecord & { id: string }>) {
     if (disallowed.has(rawDoc.id)) continue
+    if (isVideoDocument(rawDoc.doc_category, rawDoc.filename)) continue
 
     const normalizedFilename = (rawDoc.filename || '').replace(/[_-]+/g, ' ')
     const tagsText = Array.isArray(rawDoc.tags) ? rawDoc.tags.join(' ') : ''
@@ -514,7 +523,7 @@ async function fetchMetadataAndFrontMatterCandidates(
   const docIds = docs.map((d) => d.id as string)
   const disallowed = await getDisallowedLockedDocIds(supabase, docIds)
   const unlockedDocs = (docs as Array<DocumentMetadataRecord & { id: string }>).filter(
-    (d) => !disallowed.has(d.id)
+    (d) => !disallowed.has(d.id) && !isVideoDocument(d.doc_category, d.filename)
   )
 
   if (unlockedDocs.length === 0) {
@@ -617,19 +626,33 @@ export async function executeHybridSearch(
   options: HybridSearchOptions = {}
 ): Promise<SearchResultItem[]> {
   const cleanQuery = query.trim()
-  if (!cleanQuery) {
+  if (!cleanQuery || isVideoSearchQuery(cleanQuery)) {
     return []
   }
 
+  const embeddingProvider = getActiveEmbeddingProvider()
   const filterDocId = options.documentId || null
+  const defaultMinSimilarity =
+    embeddingProvider === 'nvidia'
+      ? NVIDIA_SEMANTIC_SIMILARITY_THRESHOLD
+      : DEFAULT_SEMANTIC_SIMILARITY_THRESHOLD
   const minSimilarity =
     options.minSimilarity !== undefined
       ? options.minSimilarity
-      : DEFAULT_SEMANTIC_SIMILARITY_THRESHOLD
+      : defaultMinSimilarity
 
   if (filterDocId) {
     const disallowed = await getDisallowedLockedDocIds(supabase, [filterDocId])
     if (disallowed.has(filterDocId)) {
+      return []
+    }
+    const { data: scopedDoc } = await supabase
+      .from('documents')
+      .select('filename, doc_category')
+      .eq('id', filterDocId)
+      .maybeSingle()
+
+    if (scopedDoc && isVideoDocument(scopedDoc.doc_category, scopedDoc.filename)) {
       return []
     }
   }
@@ -803,10 +826,12 @@ export async function executeHybridSearch(
   )
 
   const disallowedDocIds = await getDisallowedLockedDocIds(supabase, candidateDocIds)
-  if (disallowedDocIds.size > 0) {
-    semanticCandidates = semanticCandidates.filter((c) => !disallowedDocIds.has(c.document_id))
-    lexicalCandidates = lexicalCandidates.filter((c) => !disallowedDocIds.has(c.document_id))
-  }
+  semanticCandidates = semanticCandidates.filter(
+    (c) => !disallowedDocIds.has(c.document_id) && !isVideoDocument(c.doc_category, c.filename)
+  )
+  lexicalCandidates = lexicalCandidates.filter(
+    (c) => !disallowedDocIds.has(c.document_id) && !isVideoDocument(c.doc_category, c.filename)
+  )
 
   // Guard explicit missing-page requests: never return low-confidence semantic front pages as fake matches.
   if (requestedPage !== null && explicitPageCandidates.length === 0 && !hasTopicTermsBeyondPageRef(cleanQuery)) {
@@ -829,7 +854,8 @@ export async function executeHybridSearch(
     options.minSimilarity === undefined &&
     explicitPageCandidates.length === 0
   ) {
-    const RELAXED_THRESHOLD = 0.52
+    const RELAXED_THRESHOLD =
+      embeddingProvider === 'nvidia' ? NVIDIA_RELAXED_SIMILARITY_THRESHOLD : 0.52
     const { data: relaxedData, error: relaxedErr } = await supabase.rpc('match_document_chunks', {
       p_query_embedding: JSON.stringify(queryEmbedding),
       p_match_count: CANDIDATE_LIMIT,

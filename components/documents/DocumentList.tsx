@@ -187,12 +187,14 @@ export function DocumentList() {
             const lockExpired =
               !d.embedding_locked_at ||
               nowMs - new Date(d.embedding_locked_at).getTime() >= 2 * 60 * 1000
+            const needsRateCooldown = /cooling down|rate limit|65s|tpm/i.test(d.embedding_error || '')
+            const requiredGapMs = needsRateCooldown ? 65_000 : 3_000
             const cooldownElapsed = d.updated_at
-              ? nowMs - new Date(d.updated_at).getTime() >= 65_000
+              ? nowMs - new Date(d.updated_at).getTime() >= requiredGapMs
               : true
             const lastTriggered = lastEmbeddingResumeRef.current[d.id] || 0
 
-            if (lockExpired && cooldownElapsed && nowMs - lastTriggered >= 65_000) {
+            if (lockExpired && cooldownElapsed && nowMs - lastTriggered >= requiredGapMs) {
               lastEmbeddingResumeRef.current[d.id] = nowMs
               fetch(`/api/documents/${d.id}/reindex?resume=true`, { method: 'POST' }).catch(() => {})
             }

@@ -870,7 +870,9 @@ export async function processDocument(
     }
 
     try {
-      await indexDocument(documentId, effectiveApiKey || undefined, { maxWallTimeMs: 20_000 })
+      await indexDocument(documentId, effectiveApiKey || undefined, {
+        maxWallTimeMs: process.env.VERCEL === '1' ? 25_000 : 120_000,
+      })
     } catch (idxErr) {
       console.error(`[DocumentIndex] Indexing failed for doc ${documentId}:`, idxErr)
     }

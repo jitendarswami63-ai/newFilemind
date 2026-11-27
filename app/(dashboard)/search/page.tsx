@@ -29,6 +29,7 @@ export default function SearchPage() {
 
     setLoading(true)
     setError(null)
+    setResults([])
     setSearched(true)
 
     try {
@@ -156,7 +157,7 @@ export default function SearchPage() {
             <div className="h-16 w-16 rounded-2xl bg-[#FAF5EC] border border-[#E5DED1] flex items-center justify-center text-[#9C7D47] mb-4 shadow-2xs">
               <FileSearch className="h-8 w-8 text-[#9C7D47]" />
             </div>
-            <h3 className="text-base sm:text-lg font-bold text-[#292720]">No matching chunks found</h3>
+            <h3 className="text-base sm:text-lg font-bold text-[#292720]">No matching results found</h3>
             <p className="text-xs sm:text-sm text-[#777064] max-w-md mt-1.5 leading-relaxed">
               Try adjusting your query, searching for broader terms or specific identifiers, or verify that your uploaded documents have finished indexing.
             </p>

@@ -47,6 +47,8 @@ export interface LexicalCandidate {
 }
 
 export const DEFAULT_SEMANTIC_SIMILARITY_THRESHOLD = 0.65
+export const NVIDIA_SEMANTIC_SIMILARITY_THRESHOLD = 0.32
+export const NVIDIA_RELAXED_SIMILARITY_THRESHOLD = 0.24
 export const RRF_K = 60
 export const CANDIDATE_LIMIT = 30
 export const DEFAULT_RESULT_LIMIT = 20
@@ -57,6 +59,32 @@ export const EXACT_MATCH_BOOST = 0.05
 export function extractIdentifiers(query: string): string[] {
   const matches = query.match(/\b([A-Za-z0-9-_]{4,})\b/g) || []
   return Array.from(new Set(matches.map((m) => m.trim()).filter((m) => m.length >= 4)))
+}
+
+const VIDEO_EXTENSION_REGEX = /\.(mp4|mov|avi|mkv|webm|flv|wmv|m4v|3gp|mpeg|mpg)$/i
+const VIDEO_QUERY_TOKEN_REGEX =
+  /(?<![\p{L}\p{N}])(videos?|vedios?|mp4|mkv|webm|flv|wmv|m4v)(?![\p{L}\p{N}])|\.(?:mov|avi|3gp|mpe?g)(?![\p{L}\p{N}])/iu
+
+/**
+ * Returns true if the document is a video media asset (excluded from text search & Ask AI).
+ */
+export function isVideoDocument(
+  docCategory?: string | null,
+  filename?: string | null
+): boolean {
+  if ((docCategory || '').trim().toLowerCase() === 'video') {
+    return true
+  }
+  return VIDEO_EXTENSION_REGEX.test((filename || '').trim())
+}
+
+/**
+ * Returns true when the user is searching or asking for a video / video file.
+ */
+export function isVideoSearchQuery(query: string): boolean {
+  const clean = (query || '').trim()
+  if (!clean) return false
+  return VIDEO_QUERY_TOKEN_REGEX.test(clean)
 }
 
 function escapeRegExp(str: string): string {
@@ -139,9 +167,16 @@ export function fuseAndFilterSearchResults(
   options: HybridSearchOptions = {}
 ): SearchResultItem[] {
   const cleanQuery = query.trim()
-  if (!cleanQuery) {
+  if (!cleanQuery || isVideoSearchQuery(cleanQuery)) {
     return []
   }
+
+  const eligibleSemantic = semanticCandidates.filter(
+    (item) => !isVideoDocument(item.doc_category, item.filename)
+  )
+  const eligibleLexical = lexicalCandidates.filter(
+    (item) => !isVideoDocument(item.doc_category, item.filename)
+  )
 
   const resultLimit = Math.min(options.limit ?? DEFAULT_RESULT_LIMIT, 50)
   const minSimilarity =
@@ -167,7 +202,7 @@ export function fuseAndFilterSearchResults(
 
   const chunkMap = new Map<string, ChunkMeta>()
 
-  const sortedSemantic = [...semanticCandidates].sort(
+  const sortedSemantic = [...eligibleSemantic].sort(
     (a, b) => (b.similarity ?? 0) - (a.similarity ?? 0)
   )
   sortedSemantic.forEach((item, index) => {
@@ -193,7 +228,7 @@ export function fuseAndFilterSearchResults(
     }
   })
 
-  const sortedLexical = [...lexicalCandidates].sort(
+  const sortedLexical = [...eligibleLexical].sort(
     (a, b) => (b.rank_score ?? 0) - (a.rank_score ?? 0)
   )
   sortedLexical.forEach((item, index) => {
@@ -286,7 +321,7 @@ export function fuseAndFilterSearchResults(
     })
   }
 
-  const rawSimilarities = semanticCandidates
+  const rawSimilarities = eligibleSemantic
     .map((c) => c.similarity)
     .filter((s): s is number => typeof s === 'number')
   const minRawSimilarity = rawSimilarities.length ? Math.min(...rawSimilarities) : null
@@ -308,7 +343,7 @@ export function fuseAndFilterSearchResults(
     }))
 
     console.log(
-      `[Search Diagnostic] query="${cleanQuery}" (Passage Mode) effectiveThreshold=${minSimilarity} semanticCandidates=${semanticCandidates.length} lexicalCandidates=${lexicalCandidates.length} minRawSimilarity=${minRawSimilarity !== null ? minRawSimilarity.toFixed(4) : 'none'} maxRawSimilarity=${maxRawSimilarity !== null ? maxRawSimilarity.toFixed(4) : 'none'} semanticOnlyRejected=${semanticOnlyRejectedCount} finalPassages=${passageResults.length}`
+      `[Search Diagnostic] query="${cleanQuery}" (Passage Mode) effectiveThreshold=${minSimilarity} semanticCandidates=${eligibleSemantic.length} lexicalCandidates=${eligibleLexical.length} minRawSimilarity=${minRawSimilarity !== null ? minRawSimilarity.toFixed(4) : 'none'} maxRawSimilarity=${maxRawSimilarity !== null ? maxRawSimilarity.toFixed(4) : 'none'} semanticOnlyRejected=${semanticOnlyRejectedCount} finalPassages=${passageResults.length}`
     )
     return passageResults
   }
@@ -372,7 +407,7 @@ export function fuseAndFilterSearchResults(
   documentResults.sort((a, b) => b.score - a.score)
 
   console.log(
-    `[Search Diagnostic] query="${cleanQuery}" effectiveThreshold=${minSimilarity} semanticCandidates=${semanticCandidates.length} lexicalCandidates=${lexicalCandidates.length} minRawSimilarity=${minRawSimilarity !== null ? minRawSimilarity.toFixed(4) : 'none'} maxRawSimilarity=${maxRawSimilarity !== null ? maxRawSimilarity.toFixed(4) : 'none'} semanticOnlyRejected=${semanticOnlyRejectedCount} finalDocumentResults=${documentResults.length}`
+    `[Search Diagnostic] query="${cleanQuery}" effectiveThreshold=${minSimilarity} semanticCandidates=${eligibleSemantic.length} lexicalCandidates=${eligibleLexical.length} minRawSimilarity=${minRawSimilarity !== null ? minRawSimilarity.toFixed(4) : 'none'} maxRawSimilarity=${maxRawSimilarity !== null ? maxRawSimilarity.toFixed(4) : 'none'} semanticOnlyRejected=${semanticOnlyRejectedCount} finalDocumentResults=${documentResults.length}`
   )
 
   return documentResults.slice(0, resultLimit)
