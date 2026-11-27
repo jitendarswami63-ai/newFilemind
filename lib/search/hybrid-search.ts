@@ -9,6 +9,7 @@ import {
   LexicalCandidate,
   DEFAULT_SEMANTIC_SIMILARITY_THRESHOLD,
   CANDIDATE_LIMIT,
+  containsWholeToken,
   fuseAndFilterSearchResults,
 } from './search-fusion'
 import {
@@ -337,7 +338,7 @@ async function fetchDocumentPagesLexicalCandidates(
         .eq('documents.status', 'completed')
         .or(orFilter)
         .order('page_number', { ascending: true })
-        .limit(limit)
+        .limit(Math.max(limit * 3, 30))
 
       if (filterDocId) {
         pageQuery = pageQuery.eq('document_id', filterDocId)
@@ -361,28 +362,111 @@ async function fetchDocumentPagesLexicalCandidates(
 
   const lowerClean = cleanQuery.toLowerCase()
   return Array.from(collected.values())
-    .map((row, idx) => {
+    .flatMap((row, idx) => {
       const docMeta = Array.isArray(row.documents) ? row.documents[0] : row.documents
       const text = row.extracted_text || ''
-      const lowerText = text.toLowerCase()
-      const hitCount = keywords.filter((k) => lowerText.includes(k)).length
-      const exactPhrase = lowerText.includes(lowerClean)
-      return {
-        chunk_id: `page_${row.document_id}_${row.page_number}`,
-        document_id: row.document_id,
-        filename: docMeta?.filename || 'Document',
-        doc_category: docMeta?.doc_category,
-        page_start: row.page_number,
-        page_end: row.page_number,
-        chunk_index: idx,
-        content: text,
-        rank_score: exactPhrase ? 0.9 : 0.1 + hitCount * 0.15,
-        is_exact_match: exactPhrase || hitCount >= Math.min(2, keywords.length),
-      }
+      if (!text.trim()) return []
+
+      // Count only genuine whole-token matches so substrings like "dance" in "attendance" are excluded.
+      const hitCount = keywords.filter((k) => containsWholeToken(text, k)).length
+      const exactPhrase = containsWholeToken(text, lowerClean)
+      const isExact =
+        exactPhrase ||
+        (keywords.length >= 2 && hitCount >= 2) ||
+        (keywords.length === 1 && hitCount === 1)
+
+      if (hitCount === 0 && !isExact) return []
+
+      return [
+        {
+          chunk_id: `page_${row.document_id}_${row.page_number}`,
+          document_id: row.document_id,
+          filename: docMeta?.filename || 'Document',
+          doc_category: docMeta?.doc_category,
+          page_start: row.page_number,
+          page_end: row.page_number,
+          chunk_index: idx,
+          content: text,
+          rank_score: exactPhrase ? 0.9 : 0.1 + hitCount * 0.15,
+          is_exact_match: isExact,
+        },
+      ]
     })
-    .filter((c) => c.content.trim().length > 0)
     .sort((a, b) => (b.rank_score ?? 0) - (a.rank_score ?? 0))
     .slice(0, limit)
+}
+
+/**
+ * Searches `documents.filename`, `doc_category`, and `tags` on whole-word boundaries so
+ * media files (e.g. Videos/Images with empty pages) and exact filenames remain searchable.
+ */
+async function fetchDocumentMetadataKeywordCandidates(
+  supabase: SupabaseClient,
+  cleanQuery: string,
+  filterDocId: string | null,
+  limit: number
+): Promise<LexicalCandidate[]> {
+  const keywords = extractSearchKeywords(cleanQuery)
+    .map((k) => k.replace(/[%_,()]/g, ''))
+    .filter(Boolean)
+  if (keywords.length === 0) return []
+
+  const orClauses = keywords
+    .flatMap((k) => [`filename.ilike.%${k}%`, `doc_category.ilike.%${k}%`])
+    .join(',')
+  if (!orClauses) return []
+
+  let metaQuery = supabase
+    .from('documents')
+    .select('id, filename, doc_category, tags, page_count, extracted_data, is_locked')
+    .eq('status', 'completed')
+    .or(orClauses)
+    .limit(Math.max(limit * 2, 16))
+
+  if (filterDocId) {
+    metaQuery = metaQuery.eq('id', filterDocId)
+  }
+
+  const { data: docs } = await metaQuery
+  if (!Array.isArray(docs) || docs.length === 0) return []
+
+  const docIds = docs.map((d) => d.id as string)
+  const disallowed = await getDisallowedLockedDocIds(supabase, docIds)
+
+  const candidates: LexicalCandidate[] = []
+  for (const rawDoc of docs as Array<DocumentMetadataRecord & { id: string }>) {
+    if (disallowed.has(rawDoc.id)) continue
+
+    const normalizedFilename = (rawDoc.filename || '').replace(/[_-]+/g, ' ')
+    const tagsText = Array.isArray(rawDoc.tags) ? rawDoc.tags.join(' ') : ''
+    const formattedMeta = formatExtractedDataEvidence(rawDoc) || ''
+    const combinedMeta = `${normalizedFilename} ${rawDoc.doc_category || ''} ${tagsText} ${formattedMeta}`.trim()
+
+    const hitCount = keywords.filter((k) => containsWholeToken(combinedMeta, k)).length
+    // Require all query terms to match on multi-word metadata queries (prevents generic "Video" matching "dance video").
+    if (keywords.length >= 2 ? hitCount < Math.min(2, keywords.length) : hitCount === 0) {
+      continue
+    }
+
+    const content =
+      formattedMeta ||
+      `${rawDoc.doc_category || 'Document'} file: ${rawDoc.filename}${tagsText ? ` (Tags: ${tagsText})` : ''}`
+
+    candidates.push({
+      chunk_id: `filemeta_${rawDoc.id}`,
+      document_id: rawDoc.id,
+      filename: rawDoc.filename,
+      doc_category: rawDoc.doc_category ?? undefined,
+      page_start: 1,
+      page_end: 1,
+      chunk_index: 0,
+      content,
+      rank_score: 0.75 + hitCount * 0.05,
+      is_exact_match: hitCount === keywords.length,
+    })
+  }
+
+  return candidates.sort((a, b) => (b.rank_score ?? 0) - (a.rank_score ?? 0)).slice(0, limit)
 }
 
 /**
@@ -489,6 +573,27 @@ async function fetchMetadataAndFrontMatterCandidates(
   return results
 }
 
+function sanitizeSqlLexicalCandidates(
+  candidates: LexicalCandidate[],
+  queryText: string
+): LexicalCandidate[] {
+  const keywords = extractSearchKeywords(queryText)
+  if (keywords.length === 0) return candidates
+
+  return candidates.filter((c) => {
+    const exactWordPhrase = containsWholeToken(c.content, queryText)
+    const anyWholeKeyword = keywords.some((k) => containsWholeToken(c.content, k))
+    // When SQL FTS didn't match (rank_score ~0.1 fallback to ILIKE '%q%'), reject pure substring collisions like "attendance".
+    if (c.is_exact_match && !exactWordPhrase) {
+      c.is_exact_match = anyWholeKeyword && keywords.length === 1
+    }
+    if ((c.rank_score ?? 0) <= 0.11 && !anyWholeKeyword && !exactWordPhrase) {
+      return false
+    }
+    return true
+  })
+}
+
 function mergeLexicalCandidates(
   existing: LexicalCandidate[],
   additions: LexicalCandidate[]
@@ -583,7 +688,7 @@ export async function executeHybridSearch(
   })
 
   if (!lexError && Array.isArray(lexData)) {
-    lexicalCandidates = lexData
+    lexicalCandidates = sanitizeSqlLexicalCandidates(lexData, cleanQuery)
   } else if (lexError) {
     console.warn(`[Search] search_document_chunks_lexical RPC error:`, lexError.message)
   }
@@ -597,7 +702,7 @@ export async function executeHybridSearch(
         p_filter_document_id: filterDocId,
       })
       if (Array.isArray(retryLexData) && retryLexData.length > 0) {
-        lexicalCandidates = retryLexData
+        lexicalCandidates = sanitizeSqlLexicalCandidates(retryLexData, strippedQuery)
       }
     }
   }
@@ -621,6 +726,20 @@ export async function executeHybridSearch(
       lexicalCandidates = mergeLexicalCandidates(lexicalCandidates, pageHits)
     } catch (pageSearchErr) {
       console.warn('[Search] document_pages lexical fallback failed:', pageSearchErr)
+    }
+  }
+
+  if (requestedPage === null) {
+    try {
+      const fileMetaHits = await fetchDocumentMetadataKeywordCandidates(
+        supabase,
+        cleanQuery,
+        filterDocId,
+        resultLimit
+      )
+      lexicalCandidates = mergeLexicalCandidates(lexicalCandidates, fileMetaHits)
+    } catch (fileMetaErr) {
+      console.warn('[Search] document metadata keyword search failed:', fileMetaErr)
     }
   }
 
@@ -701,15 +820,16 @@ export async function executeHybridSearch(
     { ...options, minSimilarity }
   )
 
-  // Two-pass conceptual relaxation: if strict >= 0.65 returned zero hits and no lexical match succeeded,
-  // re-query vectors at 0.50 so paraphrased technical/math questions still retrieve the best passages.
+  // Two-pass conceptual relaxation only within a user-selected document (`filterDocId`),
+  // preventing 0.50-0.59 unrelated cross-vault noise (e.g. exam forms on unrelated queries).
   if (
+    Boolean(filterDocId) &&
     documentResults.length === 0 &&
     queryEmbedding &&
     options.minSimilarity === undefined &&
     explicitPageCandidates.length === 0
   ) {
-    const RELAXED_THRESHOLD = 0.5
+    const RELAXED_THRESHOLD = 0.52
     const { data: relaxedData, error: relaxedErr } = await supabase.rpc('match_document_chunks', {
       p_query_embedding: JSON.stringify(queryEmbedding),
       p_match_count: CANDIDATE_LIMIT,

@@ -192,14 +192,18 @@ export default function SearchPage() {
             </div>
 
             <div className="space-y-3.5">
-              {(() => {
-                const topScore = Math.max(...results.map((r) => Number(r.score) || 0), 0.0001)
-                return results.map((result, idx) => {
+              {results.map((result, idx) => {
                 const rawScore = Number(result.score) || 0
-                const relevancePct =
-                  rawScore >= 0.85
-                    ? Math.min(99, Math.round(rawScore * 100))
-                    : Math.max(55, Math.min(98, Math.round((rawScore / topScore) * 96)))
+                let relevancePct: number
+                if (rawScore >= 0.8) {
+                  relevancePct = Math.min(99, Math.round(rawScore * 100))
+                } else if (rawScore >= 0.065) {
+                  relevancePct = Math.min(97, Math.round(86 + ((rawScore - 0.065) / 0.025) * 11))
+                } else if (rawScore >= 0.028) {
+                  relevancePct = Math.min(85, Math.round(70 + ((rawScore - 0.028) / 0.037) * 15))
+                } else {
+                  relevancePct = Math.max(45, Math.min(68, Math.round(45 + (rawScore / 0.028) * 23)))
+                }
                 const relevanceLabel =
                   relevancePct >= 85 ? 'Strong Match' : relevancePct >= 70 ? 'Good Match' : 'Relevant Match'
                 const hasOtherPages = result.matching_pages && result.matching_pages.length > 1
@@ -269,8 +273,7 @@ export default function SearchPage() {
                     </div>
                   </Link>
                 )
-              })
-              })()}
+              })}
             </div>
           </div>
         )}

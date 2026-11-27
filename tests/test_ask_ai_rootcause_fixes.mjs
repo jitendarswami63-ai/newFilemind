@@ -17,6 +17,11 @@ import {
 import { verifyCitationsAgainstEvidence } from '../lib/ai/citation-verifier.ts'
 import { estimateChunkTokens } from '../lib/ai/chunker.ts'
 import { computeSegmentPlan, expandOcrSegments } from '../lib/ai/pdf-splitter.ts'
+import {
+  containsWholeToken,
+  createBoundedSnippet,
+  fuseAndFilterSearchResults,
+} from '../lib/search/search-fusion.ts'
 
 console.log('====================================================')
 console.log('🧪 FILEMIND ASK AI ROOT-CAUSE FIXES VERIFICATION')
@@ -192,6 +197,48 @@ test('Scenario 12: expandOcrSegments caps heavy scanned slices at <= 5 pages wit
     covered += ocrSegments[i].pageCount
   }
   assert.equal(covered, 42)
+})
+
+test('Scenario 13: Whole-token matcher rejects substring false positives like "attendance" for "dance"', () => {
+  assert.equal(
+    containsWholeToken('2. Hall ticket and signing the attendance sheet.', 'dance'),
+    false,
+    '"attendance" must not match whole word "dance"'
+  )
+  assert.equal(
+    containsWholeToken('Conducted strictly in accordance with rules and guidance.', 'dance'),
+    false,
+    '"guidance" must not match whole word "dance"'
+  )
+  assert.equal(
+    containsWholeToken('Annual Dance Festival 2026 Video Recording', 'dance'),
+    true,
+    'Standalone "Dance" must match'
+  )
+  assert.equal(
+    containsWholeToken('Invoice Reference Number: INV-2026-990X.', 'INV-2026-990X'),
+    true,
+    'Hyphenated identifier must match cleanly on token boundaries'
+  )
+})
+
+test('Scenario 14: Search fusion does not award Exact Match boost to substring hits or slice snippets around them', () => {
+  const attendanceDoc = {
+    chunk_id: 'noc-1',
+    document_id: 'doc-noc',
+    filename: 'NOC26GE83S1281125017 (1).pdf',
+    doc_category: 'Form',
+    page_start: 1,
+    page_end: 1,
+    content: 'A'.repeat(220) + ' Hall ticket and signing the attendance sheet: Candidates must verify ID card.',
+    similarity: 0.5329,
+  }
+
+  const semanticOnlyNoise = fuseAndFilterSearchResults([attendanceDoc], [], 'dance video')
+  assert.equal(semanticOnlyNoise.length, 0, 'Unrelated 0.5329 exam ticket must be discarded for "dance video"')
+
+  const snippet = createBoundedSnippet(attendanceDoc.content, 'dance video', 200)
+  assert.ok(!snippet.includes('signing the attendance sheet'), 'Snippet must not jump to substring "atten-dance"')
 })
 
 console.log(`\nTest Summary: ${passed} / ${total} passed`)

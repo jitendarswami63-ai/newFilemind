@@ -59,6 +59,45 @@ export function extractIdentifiers(query: string): string[] {
   return Array.from(new Set(matches.map((m) => m.trim()).filter((m) => m.length >= 4)))
 }
 
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/**
+ * Checks whether `token` appears in `text` on true token boundaries
+ * (preventing substring false positives like matching "dance" inside "attendance").
+ */
+export function containsWholeToken(text: string, token: string): boolean {
+  const clean = (token || '').trim()
+  if (!text || !clean) return false
+
+  try {
+    const pattern = new RegExp(
+      `(?<![\\p{L}\\p{N}])${escapeRegExp(clean)}(?![\\p{L}\\p{N}])`,
+      'iu'
+    )
+    return pattern.test(text)
+  } catch {
+    return text.toLowerCase().includes(clean.toLowerCase())
+  }
+}
+
+function findWholeTokenIndex(text: string, token: string): number {
+  const clean = (token || '').trim()
+  if (!text || !clean) return -1
+
+  try {
+    const pattern = new RegExp(
+      `(?<![\\p{L}\\p{N}])${escapeRegExp(clean)}(?![\\p{L}\\p{N}])`,
+      'iu'
+    )
+    const match = pattern.exec(text)
+    return match ? match.index : -1
+  } catch {
+    return text.toLowerCase().indexOf(clean.toLowerCase())
+  }
+}
+
 export function createBoundedSnippet(
   content: string,
   query: string,
@@ -71,14 +110,12 @@ export function createBoundedSnippet(
     return trimmed
   }
 
-  const lowerContent = trimmed.toLowerCase()
-  const lowerQuery = query.toLowerCase().trim()
-  let matchIndex = lowerContent.indexOf(lowerQuery)
+  let matchIndex = findWholeTokenIndex(trimmed, query.trim())
 
   if (matchIndex === -1) {
     const identifiers = extractIdentifiers(query)
     for (const id of identifiers) {
-      matchIndex = lowerContent.indexOf(id.toLowerCase())
+      matchIndex = findWholeTokenIndex(trimmed, id)
       if (matchIndex !== -1) break
     }
   }
@@ -182,14 +219,12 @@ export function fuseAndFilterSearchResults(
     }
   })
 
-  const lowerQuery = cleanQuery.toLowerCase()
   for (const item of Array.from(chunkMap.values())) {
-    const lowerContent = item.content.toLowerCase()
-    if (lowerContent.includes(lowerQuery)) {
+    if (containsWholeToken(item.content, cleanQuery)) {
       item.isExactMatch = true
     } else {
       for (const id of identifiers) {
-        if (lowerContent.includes(id.toLowerCase())) {
+        if (containsWholeToken(item.content, id)) {
           item.isExactMatch = true
           break
         }
