@@ -11,9 +11,10 @@ import {
   getServiceRoleClient,
   ChunkInsertPayload,
 } from './service-role-worker'
-import { chunkDocumentPages, validateChunksIntegrity, estimateChunkTokens } from './chunker'
+import { chunkDocumentPages, scopeContentHashToModel, validateChunksIntegrity, estimateChunkTokens } from './chunker'
 import {
   embedChunksConcurrently,
+  getActiveEmbeddingModelName,
   getActiveEmbeddingProvider,
   validateEmbeddingVector,
   isPerMinuteTokenRateLimitError,
@@ -85,29 +86,34 @@ export async function indexDocument(
     )
 
     validateChunksIntegrity(chunks)
-    totalChunksCount = chunks.length
-    console.log(`[DocumentIndex] docId=${documentId} stage=chunking attempt=1 status=completed count=${chunks.length}`)
+    const activeModelName = getActiveEmbeddingModelName()
+    const scopedChunks = chunks.map((c) => ({
+      ...c,
+      content_hash: scopeContentHashToModel(c.content_hash, activeModelName),
+    }))
+    totalChunksCount = scopedChunks.length
+    console.log(`[DocumentIndex] docId=${documentId} stage=chunking attempt=1 status=completed count=${scopedChunks.length}`)
 
-    if (chunks.length === 0) {
+    if (scopedChunks.length === 0) {
       console.warn(`[DocumentIndex] docId=${documentId} stage=chunking attempt=1 status=empty_document`)
       await markIndexingFailed(documentId, authoritativeUserId, token, 'Document text content is empty')
       return false
     }
 
     const existingCheckpoints = await getEmbeddedChunkCheckpoints(documentId)
-    const pendingChunks = chunks.filter((c) => {
+    const pendingChunks = scopedChunks.filter((c) => {
       const checkpoint = existingCheckpoints.get(c.chunk_index)
       return !checkpoint || checkpoint.content_hash !== c.content_hash
     })
-    completedCount = chunks.length - pendingChunks.length
+    completedCount = scopedChunks.length - pendingChunks.length
 
     if (pendingChunks.length === 0) {
-      const finalized = await completeCheckpointedIndexing(documentId, authoritativeUserId, token, chunks.length)
+      const finalized = await completeCheckpointedIndexing(documentId, authoritativeUserId, token, scopedChunks.length)
       if (!finalized) {
         console.warn(`[DocumentIndex] docId=${documentId} stage=finalize attempt=1 status=stale_aborted`)
         return false
       }
-      console.log(`[DocumentIndex] docId=${documentId} stage=finalize attempt=1 status=completed chunks=${chunks.length} (from checkpoints)`)
+      console.log(`[DocumentIndex] docId=${documentId} stage=finalize attempt=1 status=completed chunks=${scopedChunks.length} (from checkpoints)`)
       return true
     }
 

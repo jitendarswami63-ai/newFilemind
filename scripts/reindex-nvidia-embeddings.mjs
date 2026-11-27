@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { createClient } from '@supabase/supabase-js'
-import { chunkDocumentPages, validateChunksIntegrity } from '../lib/ai/chunker.ts'
+import { chunkDocumentPages, scopeContentHashToModel, validateChunksIntegrity } from '../lib/ai/chunker.ts'
 import {
   NVIDIA_NIM_BASE_URL,
   NVIDIA_EMBEDDING_BATCH_SIZE,
@@ -195,7 +195,7 @@ async function main() {
         page_end: c.page_end,
         chunk_index: c.chunk_index,
         content: c.content,
-        content_hash: c.content_hash,
+        content_hash: scopeContentHashToModel(c.content_hash, model),
         embedding: JSON.stringify(vecMap.get(c.chunk_index)),
         updated_at: nowIso,
       }))

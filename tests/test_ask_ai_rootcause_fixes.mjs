@@ -18,7 +18,7 @@ import {
   normalizeNvidiaModel,
 } from '../lib/ai/providers/provider-utils.ts'
 import { verifyCitationsAgainstEvidence } from '../lib/ai/citation-verifier.ts'
-import { estimateChunkTokens } from '../lib/ai/chunker.ts'
+import { estimateChunkTokens, scopeContentHashToModel } from '../lib/ai/chunker.ts'
 import { computeSegmentPlan, expandOcrSegments } from '../lib/ai/pdf-splitter.ts'
 import {
   DEFAULT_SEMANTIC_SIMILARITY_THRESHOLD,
@@ -348,6 +348,19 @@ test('Scenario 17: NVIDIA similarity threshold calibration preserves real semant
   })
   assert.equal(results.length, 1)
   assert.equal(results[0].document_id, 'doc-dsa')
+})
+
+test('Scenario 18: Checkpoint hash scoping prevents mixing partial Gemini chunks with NVIDIA vectors', () => {
+  const baseHash = 'a'.repeat(64)
+  assert.equal(scopeContentHashToModel(baseHash, 'gemini-embedding-2'), baseHash)
+
+  const nvidiaHash = scopeContentHashToModel(baseHash, 'nvidia/nemotron-3.5-embed-1b')
+  assert.equal(nvidiaHash.length, 64)
+  assert.notEqual(nvidiaHash, baseHash)
+
+  const nvidia8bHash = scopeContentHashToModel(baseHash, 'nvidia/nemotron-3.5-embed-8b')
+  assert.equal(nvidia8bHash.length, 64)
+  assert.notEqual(nvidia8bHash, nvidiaHash)
 })
 
 console.log(`\nTest Summary: ${passed} / ${total} passed`)

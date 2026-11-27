@@ -162,6 +162,13 @@ export function chunkDocumentPages(
   })
 }
 
+export function scopeContentHashToModel(baseHash: string, modelName: string): string {
+  if (!modelName || modelName === 'gemini-embedding-2') {
+    return baseHash
+  }
+  return createHash('sha256').update(`${modelName}:${baseHash}`).digest('hex')
+}
+
 export function validateChunksIntegrity(chunks: DocumentChunk[]): void {
   if (!Array.isArray(chunks)) {
     throw new Error('Chunks must be an array')
