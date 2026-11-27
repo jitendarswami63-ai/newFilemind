@@ -11,21 +11,25 @@ import {
   getServiceRoleClient,
   ChunkInsertPayload,
 } from './service-role-worker'
-import { chunkDocumentPages, validateChunksIntegrity } from './chunker'
+import { chunkDocumentPages, validateChunksIntegrity, estimateChunkTokens } from './chunker'
 import {
   embedChunksConcurrently,
   validateEmbeddingVector,
   isPerMinuteTokenRateLimitError,
+  isQuotaExhaustedError,
 } from './embeddings'
 
-const WAVE_TOKEN_BUDGET = 20_000
-const MICRO_BATCH_CHUNKS = 5
+const WAVE_TOKEN_BUDGET = 12_000
+const MICRO_BATCH_CHUNKS = 3
+const DEFAULT_WAVE_WALL_TIME_MS = 28_000
 
-function estimateChunkTokens(text: string): number {
-  return Math.ceil((text?.length || 0) / 3.5) + 16
-}
-
-export async function indexDocument(documentId: string, apiKeyOverride?: string): Promise<boolean> {
+export async function indexDocument(
+  documentId: string,
+  apiKeyOverride?: string,
+  options?: { maxWallTimeMs?: number }
+): Promise<boolean> {
+  const waveStartedAt = Date.now()
+  const maxWallTimeMs = options?.maxWallTimeMs ?? DEFAULT_WAVE_WALL_TIME_MS
 
   const doc = await getAuthoritativeDocument(documentId)
   if (!doc) {
@@ -126,6 +130,16 @@ export async function indexDocument(documentId: string, apiKeyOverride?: string)
     )
 
     for (let i = 0; i < waveChunks.length; i += MICRO_BATCH_CHUNKS) {
+      // Stop cleanly before serverless maxDuration terminates mid-batch with a dangling lock.
+      if (i > 0 && Date.now() - waveStartedAt >= maxWallTimeMs) {
+        const cooldownMsg = `Time-budgeted wave saved (${completedCount}/${chunks.length} chunks). Ready to resume next wave cleanly.`
+        await pauseIndexingForCooldown(documentId, authoritativeUserId, token, cooldownMsg)
+        console.log(
+          `[DocumentIndex] docId=${documentId} stage=wall_time_pause completed=${completedCount}/${chunks.length} elapsedMs=${Date.now() - waveStartedAt}`
+        )
+        return true
+      }
+
       const microBatch = waveChunks.slice(i, i + MICRO_BATCH_CHUNKS)
       const embeddingMap = await embedChunksConcurrently(
         microBatch.map((c) => ({ chunk_index: c.chunk_index, content: c.content })),
@@ -155,6 +169,10 @@ export async function indexDocument(documentId: string, apiKeyOverride?: string)
         return false
       }
       completedCount += microBatch.length
+
+      if (i + MICRO_BATCH_CHUNKS < waveChunks.length) {
+        await new Promise((r) => setTimeout(r, 600))
+      }
     }
 
     if (completedCount < chunks.length) {
@@ -175,8 +193,15 @@ export async function indexDocument(documentId: string, apiKeyOverride?: string)
     console.log(`[DocumentIndex] docId=${documentId} stage=finalize attempt=1 status=completed chunks=${chunks.length}`)
     return true
   } catch (err: unknown) {
-    if (isPerMinuteTokenRateLimitError(err)) {
-      const cooldownMsg = `Paused for Gemini 1-minute token rate limit (${completedCount}/${totalChunksCount || '?'} chunks saved). Ready to resume after ~65s.`
+    const rawErrMsg = err instanceof Error ? err.message : String(err || '')
+    const lowerErr = rawErrMsg.toLowerCase()
+    const isDailyLimit =
+      lowerErr.includes('per day limit') ||
+      lowerErr.includes('daily limit') ||
+      lowerErr.includes('embed_content_free_tier_requests')
+
+    if (isPerMinuteTokenRateLimitError(err) || (isQuotaExhaustedError(err) && !isDailyLimit)) {
+      const cooldownMsg = `Paused for Gemini 1-minute rate limit (${completedCount}/${totalChunksCount || '?'} chunks saved). Ready to resume after ~65s.`
       await pauseIndexingForCooldown(documentId, authoritativeUserId, token, cooldownMsg)
       console.warn(`[DocumentIndex] docId=${documentId} stage=rate_limit_pause completed=${completedCount}/${totalChunksCount}`)
       return false

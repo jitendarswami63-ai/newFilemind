@@ -1,6 +1,10 @@
 import 'server-only'
 import { SupabaseClient } from '@supabase/supabase-js'
 import { executeHybridPassageSearch, SearchResultItem } from '@/lib/search/hybrid-search'
+import {
+  buildFollowUpRetrievalQuery,
+  extractExplicitPageNumber,
+} from '@/lib/search/query-helpers'
 import type { AskAISource, AskAIResult, AskAIQuestionOptions, VerifiedCitation } from '@/types'
 import {
   normalizeFilename,
@@ -108,31 +112,28 @@ export async function askAiQuestion(
     throw new Error(`Question exceeds maximum length of ${MAX_QUESTION_LENGTH} characters`)
   }
 
-  let retrievalQuery = cleanQuestion
-  if (Array.isArray(options.history) && options.history.length > 0) {
-    const isFollowUpPattern =
-      /\b(it|its|they|them|their|this|that|these|those|more|further|detail|why|how so|what about)\b/i.test(cleanQuestion) ||
-      cleanQuestion.length < 35
-
-    if (isFollowUpPattern) {
-      const lastUserTurn = [...options.history].reverse().find((t) => t.role === 'user' && t.content?.trim())
-      if (lastUserTurn && lastUserTurn.content) {
-        const cleanLast = lastUserTurn.content.trim().slice(0, 100)
-        retrievalQuery = `${cleanLast} ${cleanQuestion}`
-      }
-    }
-  }
+  const explicitPageNumber = extractExplicitPageNumber(cleanQuestion)
+  const retrievalQuery = buildFollowUpRetrievalQuery(
+    cleanQuestion,
+    options.history,
+    explicitPageNumber
+  )
 
   const results: SearchResultItem[] = await executeHybridPassageSearch(supabase, retrievalQuery, {
     limit: MAX_EVIDENCE_ITEMS,
     documentId: options.documentId,
     apiKey: options.apiKey,
+    explicitPageNumber,
   })
 
   if (results.length === 0) {
+    const missingAnswer =
+      explicitPageNumber !== null
+        ? `I searched for Page ${explicitPageNumber} in your uploaded document(s), but Page ${explicitPageNumber} either does not exist in the document or contains no extractable text.`
+        : 'I searched your indexed documents, but found no relevant passages matching this question. Please ensure the relevant PDF is uploaded and completely indexed, or try rephrasing your question.'
+
     return {
-      answer:
-        'I searched your indexed documents, but found no relevant passages matching this question. Please ensure the relevant PDF is uploaded and completely indexed, or try rephrasing your question.',
+      answer: missingAnswer,
       sources: [],
       hasSufficientEvidence: false,
       verifiedCitations: [],

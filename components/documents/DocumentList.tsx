@@ -183,15 +183,16 @@ export function DocumentList() {
 
         const nowMs = Date.now()
         for (const d of docsRef.current) {
-          if (
-            d.status === 'completed' &&
-            d.embedding_status === 'processing' &&
-            !d.embedding_locked_at &&
-            d.updated_at
-          ) {
-            const elapsed = nowMs - new Date(d.updated_at).getTime()
+          if (d.status === 'completed' && d.embedding_status === 'processing') {
+            const lockExpired =
+              !d.embedding_locked_at ||
+              nowMs - new Date(d.embedding_locked_at).getTime() >= 2 * 60 * 1000
+            const cooldownElapsed = d.updated_at
+              ? nowMs - new Date(d.updated_at).getTime() >= 65_000
+              : true
             const lastTriggered = lastEmbeddingResumeRef.current[d.id] || 0
-            if (elapsed >= 65_000 && nowMs - lastTriggered >= 65_000) {
+
+            if (lockExpired && cooldownElapsed && nowMs - lastTriggered >= 65_000) {
               lastEmbeddingResumeRef.current[d.id] = nowMs
               fetch(`/api/documents/${d.id}/reindex?resume=true`, { method: 'POST' }).catch(() => {})
             }

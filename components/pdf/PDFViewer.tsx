@@ -199,14 +199,12 @@ export function PDFViewer({
           }).catch(() => {})
         }
 
-        if (
-          data.status === 'completed' &&
-          data.embedding_status === 'processing' &&
-          !data.embedding_locked_at &&
-          data.updated_at
-        ) {
-          const cooldownAge = nowMs - new Date(data.updated_at).getTime()
-          if (cooldownAge >= 65_000 && nowMs - lastEmbedResumeAt >= 65_000) {
+        if (data.status === 'completed' && data.embedding_status === 'processing') {
+          const lockExpired =
+            !data.embedding_locked_at ||
+            nowMs - new Date(data.embedding_locked_at).getTime() >= 2 * 60 * 1000
+          const cooldownAge = data.updated_at ? nowMs - new Date(data.updated_at).getTime() : 65_000
+          if (lockExpired && cooldownAge >= 65_000 && nowMs - lastEmbedResumeAt >= 65_000) {
             lastEmbedResumeAt = nowMs
             fetch(`/api/documents/${documentId}/reindex?resume=true`, { method: 'POST' }).catch(() => {})
           }

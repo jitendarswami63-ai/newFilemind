@@ -32,6 +32,11 @@ export function getNvidiaApiKey(): string {
   return apiKey.trim()
 }
 
+function shouldDisableThinking(model: string): boolean {
+  const lower = model.toLowerCase()
+  return lower.includes('nemotron-3.5') || lower.includes('nemotron-3-')
+}
+
 export async function generateWithNvidiaNim(
   options: ProviderGenerateOptions
 ): Promise<ProviderGenerateResult> {
@@ -77,9 +82,23 @@ export async function generateWithNvidiaNim(
   let lastError: unknown = null
 
   for (const model of modelsToTry) {
+    let allowThinkingKwargs = shouldDisableThinking(model)
+
     for (let attempt = 0; attempt < 2; attempt++) {
       const startTime = Date.now()
       try {
+        const requestBody: Record<string, unknown> = {
+          model,
+          messages,
+          temperature,
+          max_tokens: maxTokens,
+          top_p: 0.95,
+          stream: false,
+        }
+        if (allowThinkingKwargs) {
+          requestBody.chat_template_kwargs = { enable_thinking: false }
+        }
+
         const response = await fetch(`${NVIDIA_NIM_BASE_URL}/chat/completions`, {
           method: 'POST',
           headers: {
@@ -87,14 +106,7 @@ export async function generateWithNvidiaNim(
             'Content-Type': 'application/json',
             Accept: 'application/json',
           },
-          body: JSON.stringify({
-            model,
-            messages,
-            temperature,
-            max_tokens: maxTokens,
-            top_p: 0.95,
-            stream: false,
-          }),
+          body: JSON.stringify(requestBody),
           signal: AbortSignal.timeout(timeoutMs),
         })
 
@@ -104,6 +116,15 @@ export async function generateWithNvidiaNim(
           const errorText = await response.text().catch(() => '')
           const status = response.status
 
+          if (status === 401 || status === 403) {
+            throw new Error(`NVIDIA NIM returned HTTP ${status}: ${errorText.slice(0, 200)}`)
+          }
+
+          if ((status === 400 || status === 422) && allowThinkingKwargs && attempt === 0) {
+            allowThinkingKwargs = false
+            continue
+          }
+
           if ((status === 429 || status === 503) && attempt === 0) {
             console.warn(
               `[NVIDIA NIM] Model ${model} returned HTTP ${status}. Retrying in 1.5s...`
@@ -112,16 +133,18 @@ export async function generateWithNvidiaNim(
             continue
           }
 
-          if (status === 404) {
+          if (status === 404 || status === 410) {
+            lastError = new Error(`NVIDIA NIM returned HTTP ${status}: ${errorText.slice(0, 200)}`)
             console.warn(
-              `[NVIDIA NIM] Model ${model} returned 404 Not Found. Trying fallback model...`
+              `[NVIDIA NIM] Model ${model} returned ${status} (unavailable/EOL). Trying fallback model...`
             )
             break
           }
 
-          throw new Error(
+          lastError = new Error(
             `NVIDIA NIM returned HTTP ${status}: ${errorText.slice(0, 200)}`
           )
+          break
         }
 
         const data = await response.json()
@@ -129,11 +152,12 @@ export async function generateWithNvidiaNim(
         let text = choice?.message?.content
 
         if (!text || typeof text !== 'string' || !text.trim()) {
-          if (choice?.message?.reasoning_content && typeof choice.message.reasoning_content === 'string') {
-            text = choice.message.reasoning_content
-          } else {
-            throw new Error('NVIDIA NIM returned an empty response.')
-          }
+          // Do not surface truncated internal reasoning_content as the answer; try the next healthy model instead.
+          lastError = new Error(
+            `NVIDIA NIM model ${model} returned empty content (finish_reason=${choice?.finish_reason || 'unknown'}).`
+          )
+          console.warn(`[NVIDIA NIM] ${lastError instanceof Error ? lastError.message : lastError} Trying next fallback model...`)
+          break
         }
 
         text = text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim()
@@ -144,6 +168,11 @@ export async function generateWithNvidiaNim(
           }
         }
 
+        if (!text) {
+          lastError = new Error(`NVIDIA NIM model ${model} produced empty text after stripping thinking blocks.`)
+          break
+        }
+
         return {
           text: text.trim(),
           model,
@@ -152,18 +181,24 @@ export async function generateWithNvidiaNim(
         }
       } catch (err: unknown) {
         lastError = err
+        const msg = err instanceof Error ? err.message : String(err)
+        if (msg.includes('HTTP 401') || msg.includes('HTTP 403')) {
+          throw err
+        }
+
         const isTimeout =
           err instanceof Error &&
           (err.name === 'TimeoutError' || err.name === 'AbortError')
 
         console.warn(
           `[NVIDIA NIM] Model ${model} attempt ${attempt + 1}/2 failed:`,
-          err instanceof Error ? err.message : String(err).slice(0, 150)
+          msg.slice(0, 150)
         )
 
         if (isTimeout && attempt === 0) {
           continue
         }
+        break
       }
     }
   }

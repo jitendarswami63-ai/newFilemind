@@ -497,11 +497,13 @@ export class BatchUploadManager {
               return
             }
 
-            // If multi-segment processing paused at a checkpoint (lock released) or stayed pending, resume worker
-            const isPausedCheckpoint =
-              docData.status === 'processing' && !docData.processing_locked_at
+            // Resume paused checkpoints or recover stale worker locks (> 2 minutes old)
             const nowMs = Date.now()
-            if ((isPausedCheckpoint || docData.status === 'pending') && nowMs - lastResumeTriggerAt > 12_000) {
+            const isPausedOrStaleCheckpoint =
+              docData.status === 'processing' &&
+              (!docData.processing_locked_at ||
+                nowMs - new Date(docData.processing_locked_at).getTime() >= 2 * 60 * 1000)
+            if ((isPausedOrStaleCheckpoint || docData.status === 'pending') && nowMs - lastResumeTriggerAt > 12_000) {
               lastResumeTriggerAt = nowMs
               fetch('/api/documents/process-queue', {
                 method: 'POST',

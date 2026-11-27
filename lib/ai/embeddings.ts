@@ -11,9 +11,8 @@ export const FALLBACK_EMBEDDING_MODELS = Array.from(
     [
       EMBEDDING_MODEL,
       'gemini-embedding-2',
-      'gemini-embedding-001',
       'gemini-embedding-2-preview',
-    ].filter((m) => m && m !== 'text-embedding-004')
+    ].filter((m) => m && m !== 'text-embedding-004' && m !== 'gemini-embedding-001')
   )
 )
 export const EMBEDDING_DIMENSION = 768
@@ -409,7 +408,7 @@ export async function embedChunksConcurrently(
           }
 
           if (batchQueue.length > 0) {
-            const pacingDelay = batchQueue.length > 8 ? 400 : 150
+            const pacingDelay = batchQueue.length > 4 ? 1200 : 400
             await new Promise((r) => setTimeout(r, pacingDelay))
           }
         } catch (batchErr: unknown) {

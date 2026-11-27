@@ -124,9 +124,9 @@ export async function POST(request: NextRequest) {
         }
       }
 
-      if (doc.status === 'processing' || doc.embedding_status === 'processing') {
+      if (doc.status === 'processing') {
         return NextResponse.json({
-          answer: `The document "${doc.filename}" is currently being processed and indexed for AI search. Please wait until indexing completes before asking questions.`,
+          answer: `The document "${doc.filename}" is currently being processed and extracted. Please wait until page extraction completes before asking questions.`,
           sources: [],
           verifiedCitations: [],
           status: 'indexing_in_progress',
@@ -142,6 +142,7 @@ export async function POST(request: NextRequest) {
         })
       }
 
+      // Allow Ask AI using extracted document_pages + metadata even when vector waves are still cooling down or failed.
       if (doc.embedding_status !== 'completed') {
         const { count: extractedPagesCount } = await supabase
           .from('document_pages')
@@ -149,6 +150,15 @@ export async function POST(request: NextRequest) {
           .eq('document_id', documentId)
 
         if (!extractedPagesCount || extractedPagesCount === 0) {
+          if (doc.embedding_status === 'processing') {
+            return NextResponse.json({
+              answer: `The document "${doc.filename}" is currently being indexed for AI search. Please wait until indexing completes before asking questions.`,
+              sources: [],
+              verifiedCitations: [],
+              status: 'indexing_in_progress',
+            })
+          }
+
           if (doc.embedding_status === 'failed') {
             return NextResponse.json({
               answer: `The search index for "${doc.filename}" is not available (indexing failed). Please retry indexing from the document view.`,

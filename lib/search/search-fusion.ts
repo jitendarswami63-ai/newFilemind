@@ -18,6 +18,7 @@ export interface HybridSearchOptions {
   deduplicateByDocument?: boolean
   enableSemantic?: boolean
   apiKey?: string
+  explicitPageNumber?: number | null
 }
 
 export interface SemanticCandidate {

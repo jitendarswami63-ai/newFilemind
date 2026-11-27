@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import crypto from 'node:crypto'
 import { getServiceRoleClient } from '@/lib/ai/service-role-worker'
+import { indexDocument } from '@/lib/ai/index-document'
 import { processUniversalFile } from '@/lib/files/processing-engine'
 
 export const maxDuration = 60
@@ -84,6 +85,49 @@ async function handleCronWorker(request: Request) {
       })
     } catch (docErr) {
       console.error('[CronWorker] Error processing claimed document:', docErr)
+    }
+  }
+
+  // Resume up to 1 cooled-down or stale-locked embedding wave if execution budget remains.
+  if (Date.now() - startTime < 35_000) {
+    try {
+      const sixtyFiveSecAgoIso = new Date(Date.now() - 65_000).toISOString()
+      const threeMinutesAgoIso = new Date(Date.now() - 3 * 60 * 1000).toISOString()
+
+      const { data: stalledEmbeddings } = await serviceClient
+        .from('documents')
+        .select('id, user_id, embedding_locked_at, updated_at')
+        .eq('status', 'completed')
+        .eq('embedding_status', 'processing')
+        .or(`embedding_locked_at.is.null,embedding_locked_at.lt.${threeMinutesAgoIso}`)
+        .lt('updated_at', sixtyFiveSecAgoIso)
+        .order('updated_at', { ascending: true })
+        .limit(1)
+
+      const targetDoc = stalledEmbeddings?.[0]
+      if (targetDoc?.id) {
+        const waveStartTime = Date.now()
+        let ownerByok: string | undefined
+        try {
+          const { data: ownerData } = await serviceClient.auth.admin.getUserById(targetDoc.user_id)
+          const rawKey = ownerData?.user?.app_metadata?.byok_gemini_key
+          if (typeof rawKey === 'string' && rawKey.trim()) {
+            ownerByok = rawKey.trim()
+          }
+        } catch {}
+
+        const remainingBudgetMs = Math.max(10_000, 45_000 - (Date.now() - startTime))
+        const indexed = await indexDocument(targetDoc.id, ownerByok, {
+          maxWallTimeMs: remainingBudgetMs,
+        })
+        results.push({
+          documentId: targetDoc.id,
+          success: indexed,
+          durationMs: Date.now() - waveStartTime,
+        })
+      }
+    } catch (embedResumeErr) {
+      console.error('[CronWorker] Error resuming stalled embedding wave:', embedResumeErr)
     }
   }
 

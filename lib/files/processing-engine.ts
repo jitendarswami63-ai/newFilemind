@@ -37,8 +37,9 @@ function getCandidateModels(): string[] {
       [
         process.env.GEMINI_MODEL,
         'gemini-flash-lite-latest',
-        'gemini-3.5-flash',
+        'gemini-3.5-flash-lite',
         'gemini-flash-latest',
+        'gemini-3.8-flash',
         process.env.GEMINI_FALLBACK_MODEL,
       ].filter(Boolean) as string[]
     )

@@ -77,8 +77,8 @@ test('Scenario 3: sanitizeNvidiaError shields API keys and translates HTTP codes
   assert.ok(sanitizedTimeout.includes('timed out'))
 })
 
-test('Scenario 4: NVIDIA NIM defaults to llama-3.1-nemotron-70b-instruct and normalizes vendor namespaces', () => {
-  assert.equal(DEFAULT_NVIDIA_MODEL, 'nvidia/llama-3.1-nemotron-70b-instruct')
+test('Scenario 4: NVIDIA NIM defaults to active nemotron-3.5-lightning-30b-a3b and normalizes vendor namespaces', () => {
+  assert.equal(DEFAULT_NVIDIA_MODEL, 'nvidia/nemotron-3.5-lightning-30b-a3b')
   assert.equal(NVIDIA_NIM_BASE_URL, 'https://integrate.api.nvidia.com/v1')
   assert.equal(
     normalizeNvidiaModel('nemotron-3.5-lightning-30b-a3b'),

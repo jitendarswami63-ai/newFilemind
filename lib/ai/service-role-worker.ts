@@ -2,6 +2,7 @@ import 'server-only'
 import crypto from 'crypto'
 import { createClient, SupabaseClient } from '@supabase/supabase-js'
 import { STORAGE_BUCKET } from '@/lib/constants'
+import { storageService, StorageProvider } from '@/lib/storage/storage-service'
 import { NormalizedMetadataItem } from './schema'
 
 export interface AuthoritativeDocument {
@@ -9,7 +10,9 @@ export interface AuthoritativeDocument {
   user_id: string
   filename: string
   storage_path: string
+  storage_provider?: string | null
   status: string
+  processing_stage?: string | null
   processing_attempts: number
   processing_locked_at: string | null
   processing_token: string | null
@@ -64,13 +67,25 @@ export async function getAuthoritativeDocument(
 ): Promise<AuthoritativeDocument | null> {
   const client = getServiceRoleClient()
 
-  const { data, error } = await client
+  let { data, error } = await client
     .from('documents')
     .select(
-      'id, user_id, filename, storage_path, status, processing_attempts, processing_locked_at, processing_token, doc_category, tags, extracted_data, is_scanned, embedding_status, embedding_error, optimization_status'
+      'id, user_id, filename, storage_path, storage_provider, status, processing_stage, processing_attempts, processing_locked_at, processing_token, doc_category, tags, extracted_data, is_scanned, embedding_status, embedding_error, optimization_status'
     )
     .eq('id', documentId)
     .single()
+
+  if (error && (error.code === '42703' || error.message?.includes('storage_provider'))) {
+    const fallback = await client
+      .from('documents')
+      .select(
+        'id, user_id, filename, storage_path, status, processing_stage, processing_attempts, processing_locked_at, processing_token, doc_category, tags, extracted_data, is_scanned, embedding_status, embedding_error, optimization_status'
+      )
+      .eq('id', documentId)
+      .single()
+    data = fallback.data ? { ...fallback.data, storage_provider: null } : null
+    error = fallback.error
+  }
 
   if (error || !data) {
     return null
@@ -81,7 +96,9 @@ export async function getAuthoritativeDocument(
     user_id: data.user_id,
     filename: data.filename,
     storage_path: data.storage_path,
+    storage_provider: data.storage_provider || null,
     status: data.status,
+    processing_stage: data.processing_stage || null,
     processing_attempts: data.processing_attempts,
     processing_locked_at: data.processing_locked_at,
     processing_token: data.processing_token || null,
@@ -110,26 +127,83 @@ export async function acquireLock(
     return data as string
   }
 
-  // Fallback for paused checkpoints whose processing_locked_at was cleared to NULL (SQL `< interval` evaluates NULL as false)
+  // Fallback for paused checkpoints (processing_locked_at IS NULL) or stale crashed locks (> 2m old)
   const fallbackToken = crypto.randomUUID()
+  const twoMinutesAgoIso = new Date(Date.now() - 2 * 60 * 1000).toISOString()
+  const nowIso = new Date().toISOString()
+
   const { data: resumed } = await client
     .from('documents')
     .update({
       status: 'processing',
       processing_stage: 'resuming',
-      processing_locked_at: new Date().toISOString(),
+      processing_locked_at: nowIso,
       processing_token: fallbackToken,
       error_message: null,
-      updated_at: new Date().toISOString(),
+      updated_at: nowIso,
     })
     .eq('id', documentId)
     .eq('user_id', authoritativeUserId)
     .eq('status', 'processing')
-    .is('processing_locked_at', null)
+    .or(`processing_locked_at.is.null,processing_locked_at.lt.${twoMinutesAgoIso}`)
     .select('processing_token')
     .maybeSingle()
 
   return resumed?.processing_token || null
+}
+
+/**
+ * Finalizes document processing without re-inserting hundreds/thousands of already-checkpointed rows.
+ */
+export async function finalizeExistingCheckpointedDocument(
+  documentId: string,
+  authoritativeUserId: string,
+  token: string,
+  payload: {
+    doc_category: string
+    tags: string[]
+    extracted_data: Record<string, unknown>
+    page_count: number
+    is_scanned: boolean
+  }
+): Promise<boolean> {
+  const client = getServiceRoleClient()
+
+  const { data: fenceDoc } = await client
+    .from('documents')
+    .select('id')
+    .eq('id', documentId)
+    .eq('user_id', authoritativeUserId)
+    .eq('processing_token', token)
+    .maybeSingle()
+
+  if (!fenceDoc) {
+    return false
+  }
+
+  const nowIso = new Date().toISOString()
+  const { data, error } = await client
+    .from('documents')
+    .update({
+      status: 'completed',
+      doc_category: payload.doc_category,
+      tags: payload.tags,
+      extracted_data: payload.extracted_data,
+      page_count: payload.page_count,
+      is_scanned: payload.is_scanned,
+      processing_stage: 'finalized',
+      processing_locked_at: null,
+      processing_token: null,
+      error_message: null,
+      updated_at: nowIso,
+    })
+    .eq('id', documentId)
+    .eq('user_id', authoritativeUserId)
+    .eq('processing_token', token)
+    .select('id')
+    .maybeSingle()
+
+  return !error && Boolean(data)
 }
 
 export async function finalizeResults(
@@ -291,10 +365,11 @@ export async function getCompletedPageNumbers(documentId: string): Promise<Set<n
   return completed
 }
 
-import { storageService } from '@/lib/storage/storage-service'
-
-export async function downloadDocumentBuffer(storagePath: string): Promise<Buffer> {
-  const { buffer } = await storageService.downloadBuffer(storagePath)
+export async function downloadDocumentBuffer(
+  storagePath: string,
+  storageProvider?: StorageProvider
+): Promise<Buffer> {
+  const { buffer } = await storageService.downloadBuffer(storagePath, storageProvider)
   return buffer
 }
 
@@ -353,23 +428,26 @@ export async function acquireIndexingLock(
     return data as string
   }
 
-  // Reclaim paused embedding cooldown checkpoints (embedding_status = 'processing' with embedding_locked_at = NULL)
+  // Reclaim paused cooldown waves (locked_at IS NULL) or stale worker waves (locked_at > 2m old)
   const fallbackToken = crypto.randomUUID()
+  const twoMinutesAgoIso = new Date(Date.now() - 2 * 60 * 1000).toISOString()
+  const nowIso = new Date().toISOString()
+
   const { data: resumed } = await client
     .from('documents')
     .update({
       embedding_status: 'processing',
-      embedding_started_at: new Date().toISOString(),
-      embedding_locked_at: new Date().toISOString(),
+      embedding_started_at: nowIso,
+      embedding_locked_at: nowIso,
       embedding_token: fallbackToken,
       embedding_error: null,
-      updated_at: new Date().toISOString(),
+      updated_at: nowIso,
     })
     .eq('id', documentId)
     .eq('user_id', authoritativeUserId)
     .eq('status', 'completed')
     .eq('embedding_status', 'processing')
-    .is('embedding_locked_at', null)
+    .or(`embedding_locked_at.is.null,embedding_locked_at.lt.${twoMinutesAgoIso}`)
     .select('embedding_token')
     .maybeSingle()
 

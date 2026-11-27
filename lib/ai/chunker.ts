@@ -20,6 +20,14 @@ const OVERLAP_CHARS = 500
 
 const MIN_CHUNK_CHARS = 100
 
+/**
+ * Conservative token estimator (~2.2 chars/token) so math notation, tables,
+ * and code symbols stay within Gemini Free Tier's 30k TPM limit.
+ */
+export function estimateChunkTokens(text: string): number {
+  return Math.ceil((text?.length || 0) / 2.2) + 24
+}
+
 export function chunkDocumentPages(
   documentId: string,
   pages: PageText[]

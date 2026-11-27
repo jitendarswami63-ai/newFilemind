@@ -229,6 +229,39 @@ export function computeSegmentPlan(totalPages: number, fileSizeBytes: number): S
   }
 }
 
+/**
+ * Splits oversized OCR segments into bounded slices (`<= maxPagesPerOcrCall`) so each
+ * scanned Gemini call completes and checkpoints well inside the serverless timeout.
+ */
+export function expandOcrSegments(
+  segments: SegmentRange[],
+  maxPagesPerOcrCall: number = 5
+): SegmentRange[] {
+  const expanded: SegmentRange[] = []
+  for (const seg of segments) {
+    if (seg.pageCount <= maxPagesPerOcrCall) {
+      expanded.push(seg)
+      continue
+    }
+    for (let start = seg.pageStart; start <= seg.pageEnd; start += maxPagesPerOcrCall) {
+      const end = Math.min(start + maxPagesPerOcrCall - 1, seg.pageEnd)
+      expanded.push({
+        segmentIndex: expanded.length + 1,
+        totalSegments: 0,
+        pageStart: start,
+        pageEnd: end,
+        pageCount: end - start + 1,
+      })
+    }
+  }
+  const total = expanded.length
+  return expanded.map((s, idx) => ({
+    ...s,
+    segmentIndex: idx + 1,
+    totalSegments: total,
+  }))
+}
+
 export async function extractPdfSegment(
   source: Buffer | PDFDocument,
   pageStart: number,

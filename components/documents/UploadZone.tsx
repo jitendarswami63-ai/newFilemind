@@ -60,8 +60,19 @@ export function UploadZone({ onUploadComplete, compact = false, className = '' }
   }, [manager])
 
   const completedIdsRef = useRef<Set<string>>(new Set())
+  const registeredIdsRef = useRef<Set<string>>(new Set())
   useEffect(() => {
     items.forEach((item) => {
+      if (
+        (item.status === 'secured' || item.status === 'processing') &&
+        item.documentId &&
+        !registeredIdsRef.current.has(item.documentId)
+      ) {
+        registeredIdsRef.current.add(item.documentId)
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new CustomEvent('filemind:documents-updated', { detail: { documentId: item.documentId } }))
+        }
+      }
       if (item.status === 'completed' && item.documentId && !completedIdsRef.current.has(item.documentId)) {
         completedIdsRef.current.add(item.documentId)
         if (typeof window !== 'undefined') {

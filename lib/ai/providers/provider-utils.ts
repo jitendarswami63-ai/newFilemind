@@ -1,13 +1,13 @@
 import type { LLMProvider } from './types.ts'
 
-export const DEFAULT_NVIDIA_MODEL = 'nvidia/llama-3.1-nemotron-70b-instruct'
+export const DEFAULT_NVIDIA_MODEL = 'nvidia/nemotron-3.5-lightning-30b-a3b'
 export const NVIDIA_NIM_BASE_URL = 'https://integrate.api.nvidia.com/v1'
 
 export const CANDIDATE_NVIDIA_MODELS = [
-  'nvidia/nemotron-3.5-lightning-30b-a3b',
   DEFAULT_NVIDIA_MODEL,
-  'meta/llama-3.3-70b-instruct',
-  'meta/llama-3.1-70b-instruct',
+  'nvidia/nemotron-3.5-super-vl-120b-a12b',
+  'nvidia/nemotron-3-ultra-550b-a55b',
+  'nvidia/nemotron-3.5-bolt-e4b',
 ]
 
 /**

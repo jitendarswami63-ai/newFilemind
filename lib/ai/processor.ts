@@ -5,6 +5,7 @@ import type { PDFDocument } from 'pdf-lib'
 import {
   getAuthoritativeDocument,
   acquireLock,
+  finalizeExistingCheckpointedDocument,
   finalizeResults,
   markFailed,
   downloadDocumentBuffer,
@@ -18,6 +19,7 @@ import {
   getDocumentPages,
   getServiceRoleClient,
 } from './service-role-worker'
+import type { StorageProvider } from '@/lib/storage/storage-service'
 import { DocumentAiOutputSchema, validatePageIntegrity, DocumentAiOutput, NormalizedMetadataItem } from './schema'
 import { indexDocument } from './index-document'
 import { optimizePdfBuffer } from '@/lib/storage/optimizer'
@@ -31,6 +33,7 @@ import {
 } from './pdf-page-validator'
 import {
   computeSegmentPlan,
+  expandOcrSegments,
   extractPdfSegment,
   remapSegmentPagesToOriginal,
   validateSegmentExtractionCompleteness,
@@ -51,6 +54,22 @@ export {
   MAX_TOTAL_DOCUMENT_PAGES,
   getAndValidatePdfPageCount,
   categorizeDocumentError,
+}
+
+function getOrderedGeminiCandidateModels(): string[] {
+  return Array.from(
+    new Set(
+      [
+        process.env.GEMINI_MODEL,
+        'gemini-flash-lite-latest',
+        'gemini-3.5-flash-lite',
+        'gemini-flash-latest',
+        'gemini-3.8-flash',
+        'gemini-3.1-flash-lite',
+        process.env.GEMINI_FALLBACK_MODEL,
+      ].filter(Boolean) as string[]
+    )
+  )
 }
 
 const SYSTEM_INSTRUCTION = `You are a secure, authoritative PDF document analyzer.
@@ -178,19 +197,7 @@ async function extractStructuredDataWithGemini({
 
     console.log(`[DocumentAI] docId=${documentId} stage=poll attempt=${activeAttempt} status=active`)
 
-    const candidateModels = Array.from(
-      new Set(
-        [
-          process.env.GEMINI_MODEL,
-          'gemini-3.5-flash-lite',
-          'gemini-3.1-flash-lite',
-          'gemini-flash-latest',
-          'gemini-3.8-flash',
-          'gemini-flash-lite-latest',
-          process.env.GEMINI_FALLBACK_MODEL,
-        ].filter(Boolean) as string[]
-      )
-    )
+    const candidateModels = getOrderedGeminiCandidateModels()
 
     let response: { text?: string } | null = null
     let lastGenError: unknown = null
@@ -419,7 +426,11 @@ async function processSegmentWithAdaptiveBisection({
       errStr.includes('MAX_TOKENS') ||
       errStr.includes('Extraction incomplete')
 
-    if (isTruncationOrIncomplete && segment.pageCount > 1 && depth < 1) {
+    const isTimeoutOrTransient =
+      errStr.toLowerCase().includes('timeout') ||
+      errStr.toLowerCase().includes('timed out')
+
+    if ((isTruncationOrIncomplete || isTimeoutOrTransient) && segment.pageCount > 1 && depth < 2) {
       console.warn(
         `[DocumentAI] docId=${documentId} segment pages=${segment.pageStart}..${segment.pageEnd} hit extraction or token limit. Performing adaptive bisection (depth ${depth + 1})...`
       )
@@ -512,11 +523,16 @@ export async function processDocument(
     )
   })
 
+  const runStartedAt = Date.now()
+
   try {
     const runProcessing = async (): Promise<boolean> => {
       console.log(`[DocumentAI] docId=${documentId} stage=download attempt=${activeAttempt} status=started`)
-      const pdfBuffer = await downloadDocumentBuffer(storagePath)
-    console.log(`[DocumentAI] docId=${documentId} stage=download attempt=${activeAttempt} status=completed`)
+      const pdfBuffer = await downloadDocumentBuffer(
+        storagePath,
+        (doc.storage_provider as StorageProvider | null) || undefined
+      )
+      console.log(`[DocumentAI] docId=${documentId} stage=download attempt=${activeAttempt} status=completed`)
 
     let canonicalBuffer = pdfBuffer
     let currentStoragePath = storagePath
@@ -640,7 +656,13 @@ export async function processDocument(
       `[DocumentAI] docId=${documentId} stage=segmentation segments=${segmentPlan.totalSegments} segmentSize=${segmentPlan.segmentSize} totalPages=${validatedPageCount} cachedPages=${alreadyCompletedPages.size}`
     )
 
-    if (alreadyCompletedPages.size < validatedPageCount) {
+    const isResumingScannedSegments =
+      alreadyCompletedPages.size > 0 &&
+      (Boolean(doc.is_scanned) ||
+        Boolean(doc.processing_stage?.startsWith('segment_')) ||
+        Boolean(doc.processing_stage?.startsWith('paused_at_page_')))
+
+    if (alreadyCompletedPages.size < validatedPageCount && !isResumingScannedSegments) {
       console.log(`[DocumentAI] docId=${documentId} stage=native_extract attempt=${activeAttempt} status=started`)
       const nativeResult = await extractNativePdfText(canonicalBuffer)
       console.log(
@@ -676,19 +698,7 @@ export async function processDocument(
           savedPagesCount = alreadyCompletedPages.size
         }
 
-        const candidateModels = Array.from(
-          new Set(
-            [
-              process.env.GEMINI_MODEL,
-              'gemini-3.5-flash-lite',
-              'gemini-3.1-flash-lite',
-              'gemini-flash-latest',
-              'gemini-3.8-flash',
-              'gemini-flash-lite-latest',
-              process.env.GEMINI_FALLBACK_MODEL,
-            ].filter(Boolean) as string[]
-          )
-        )
+        const candidateModels = getOrderedGeminiCandidateModels()
 
         const introText = extractIntroductorySample(nativeResult.pages, 8, 6000)
         const metaResult = await synthesizeDocumentMetadataWithGemini({
@@ -705,9 +715,15 @@ export async function processDocument(
         if (metaResult.summary) summaryText = metaResult.summary
         isScannedDoc = false
       }
+    } else if (isResumingScannedSegments) {
+      isScannedDoc = true
+      console.log(
+        `[DocumentAI] docId=${documentId} stage=resume_scanned_fast_path cachedPages=${alreadyCompletedPages.size}/${validatedPageCount} - Skipping redundant native PDF scan`
+      )
     }
 
-    for (const segment of segmentPlan.segments) {
+    const ocrSegments = expandOcrSegments(segmentPlan.segments, 5)
+    for (const segment of ocrSegments) {
       let isSegmentComplete = true
       for (let p = segment.pageStart; p <= segment.pageEnd; p++) {
         if (!alreadyCompletedPages.has(p)) {
@@ -721,6 +737,27 @@ export async function processDocument(
           `[DocumentAI] docId=${documentId} stage=segment_process segment=${segment.segmentIndex}/${segment.totalSegments} pages=${segment.pageStart}..${segment.pageEnd} status=already_completed (resumed)`
         )
         continue
+      }
+
+      // Pause cleanly with saved checkpoints before hitting the 52s serverless deadline.
+      if (savedPagesCount > 0 && Date.now() - runStartedAt > 33_000) {
+        console.log(
+          `[DocumentAI] docId=${documentId} stage=wall_time_pause pagesSaved=${savedPagesCount}/${validatedPageCount} elapsedMs=${Date.now() - runStartedAt}`
+        )
+        const adminClient = getServiceRoleClient()
+        await adminClient
+          .from('documents')
+          .update({
+            status: 'processing',
+            processing_locked_at: null,
+            processing_token: null,
+            processing_stage: `paused_at_page_${savedPagesCount}`,
+            is_scanned: true,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', documentId)
+          .eq('processing_token', token)
+        return false
       }
 
       console.log(
@@ -755,6 +792,7 @@ export async function processDocument(
       for (const p of segmentResult.pages) {
         alreadyCompletedPages.add(p.page_number)
       }
+      savedPagesCount = alreadyCompletedPages.size
 
       if (segmentResult.metadata) {
         if (segment.segmentIndex === 1 && segmentResult.metadata.doc_category) {
@@ -775,8 +813,8 @@ export async function processDocument(
         `[DocumentAI] docId=${documentId} stage=segment_process segment=${segment.segmentIndex}/${segment.totalSegments} attempt=${activeAttempt} status=checkpointed pages=${segmentResult.pages.length}`
       )
 
-      if (segment.segmentIndex < segmentPlan.totalSegments) {
-        await new Promise((r) => setTimeout(r, 1200))
+      if (segment.segmentIndex < ocrSegments.length) {
+        await new Promise((r) => setTimeout(r, 800))
       }
     }
 
@@ -787,19 +825,36 @@ export async function processDocument(
     validatePageIntegrity(finalPages, validatedPageCount)
 
     console.log(`[DocumentAI] docId=${documentId} stage=finalize attempt=${activeAttempt} status=started`)
-    const finalized = await finalizeResults(
+    const finalizedPayload = {
+      smart_title: smartTitle,
+      summary: summaryText,
+      metadata: accumulatedMetadata,
+      page_count: validatedPageCount,
+    }
+
+    let finalized = await finalizeExistingCheckpointedDocument(
       documentId,
       authoritativeUserId,
       token,
       {
         doc_category: docCategory,
         tags: accumulatedTags,
-        metadata: accumulatedMetadata,
-        pages: finalPages,
+        extracted_data: finalizedPayload,
         page_count: validatedPageCount,
         is_scanned: isScannedDoc,
       }
     )
+
+    if (!finalized) {
+      finalized = await finalizeResults(documentId, authoritativeUserId, token, {
+        doc_category: docCategory,
+        tags: accumulatedTags,
+        metadata: accumulatedMetadata,
+        pages: finalPages,
+        page_count: validatedPageCount,
+        is_scanned: isScannedDoc,
+      })
+    }
 
     if (!finalized) {
       console.warn(`[DocumentAI] docId=${documentId} stage=finalize attempt=${activeAttempt} status=stale_aborted`)
@@ -808,21 +863,6 @@ export async function processDocument(
 
     console.log(`[DocumentAI] docId=${documentId} stage=finalize attempt=${activeAttempt} status=completed`)
 
-    try {
-      const adminClient = getServiceRoleClient()
-      await adminClient
-        .from('documents')
-        .update({
-          extracted_data: {
-            smart_title: smartTitle,
-            summary: summaryText,
-            metadata: accumulatedMetadata,
-            page_count: validatedPageCount,
-          },
-        })
-        .eq('id', documentId)
-    } catch {}
-
     // Clear the extraction timeout before embedding so long vector indexing never rolls back finalized completion
     if (timeoutTimer) {
       clearTimeout(timeoutTimer)
@@ -830,7 +870,7 @@ export async function processDocument(
     }
 
     try {
-      await indexDocument(documentId, effectiveApiKey || undefined)
+      await indexDocument(documentId, effectiveApiKey || undefined, { maxWallTimeMs: 20_000 })
     } catch (idxErr) {
       console.error(`[DocumentIndex] Indexing failed for doc ${documentId}:`, idxErr)
     }
@@ -846,9 +886,9 @@ export async function processDocument(
       errorMsg.toLowerCase().includes('timeout') ||
       errorMsg.toLowerCase().includes('timed out')
 
-    if (isTimeout && savedPagesCount > 0) {
+    if (isTimeout && (savedPagesCount > 0 || activeAttempt < 3)) {
       console.warn(
-        `[DocumentAI] docId=${documentId} stage=timeout_pause pagesSaved=${savedPagesCount}. Releasing lock for resumption.`
+        `[DocumentAI] docId=${documentId} stage=timeout_pause pagesSaved=${savedPagesCount} attempt=${activeAttempt}. Releasing lock for resumption.`
       )
       try {
         const adminClient = getServiceRoleClient()
@@ -858,7 +898,7 @@ export async function processDocument(
             status: 'processing',
             processing_locked_at: null,
             processing_token: null,
-            processing_stage: `paused_at_page_${savedPagesCount}`,
+            processing_stage: savedPagesCount > 0 ? `paused_at_page_${savedPagesCount}` : 'retrying_after_timeout',
             updated_at: new Date().toISOString(),
           })
           .eq('id', documentId)

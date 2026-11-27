@@ -11,7 +11,7 @@ const cspHeader = `
   media-src 'self' blob: data:;
   frame-src 'self' blob: data: https://*.supabase.co https://*.supabase.in https://api.razorpay.com https://*.razorpay.com;
   frame-ancestors 'self';
-  connect-src 'self' https://*.supabase.co https://*.supabase.in https://translate.googleapis.com https://api.razorpay.com https://*.razorpay.com https://*.google-analytics.com https://*.analytics.google.com https://*.googletagmanager.com;
+  connect-src 'self' https://*.supabase.co https://*.supabase.in https://*.r2.cloudflarestorage.com https://translate.googleapis.com https://api.razorpay.com https://*.razorpay.com https://*.google-analytics.com https://*.analytics.google.com https://*.googletagmanager.com;
 `.replace(/\s{2,}/g, ' ').trim()
 
 const nextConfig: NextConfig = {

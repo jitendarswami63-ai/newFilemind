@@ -11,8 +11,500 @@ import {
   CANDIDATE_LIMIT,
   fuseAndFilterSearchResults,
 } from './search-fusion'
+import {
+  DocumentMetadataRecord,
+  QueryIntent,
+  detectQueryIntent,
+  extractExplicitPageNumber,
+  extractSearchKeywords,
+  formatExtractedDataEvidence,
+  hasTopicTermsBeyondPageRef,
+  isBoilerplateFrontMatter,
+  stripConversationalWrapper,
+} from './query-helpers'
 
 export * from './search-fusion'
+export * from './query-helpers'
+
+/**
+ * Returns the subset of document IDs that are currently locked and lack an active biometric lease.
+ */
+async function getDisallowedLockedDocIds(
+  supabase: SupabaseClient,
+  docIds: string[]
+): Promise<Set<string>> {
+  const uniqueIds = Array.from(new Set(docIds.filter(Boolean)))
+  if (uniqueIds.length === 0) return new Set()
+
+  const { data: lockedDocs } = await supabase
+    .from('documents')
+    .select('id')
+    .in('id', uniqueIds)
+    .eq('is_locked', true)
+
+  if (!lockedDocs || lockedDocs.length === 0) {
+    return new Set()
+  }
+
+  let userId: string | null = null
+  try {
+    const {
+      data: { user },
+    } = await supabase.auth.getUser()
+    userId = user?.id || null
+  } catch {
+    userId = null
+  }
+
+  const allowedIds = new Set<string>()
+  if (userId) {
+    for (const doc of lockedDocs as Array<{ id: string }>) {
+      const hasLease = await hasActiveBiometricLease(userId, doc.id)
+      if (hasLease) {
+        allowedIds.add(doc.id)
+      }
+    }
+  }
+
+  return new Set(
+    (lockedDocs as Array<{ id: string }>)
+      .map((d) => d.id)
+      .filter((id) => !allowedIds.has(id))
+  )
+}
+
+/**
+ * Retrieves explicit page candidates (`pageNum` plus +/-1 neighbor pages) across either
+ * the targeted document or unlocked completed documents containing that page number.
+ */
+async function fetchExplicitPageCandidates(
+  supabase: SupabaseClient,
+  pageNum: number,
+  cleanQuery: string,
+  filterDocId: string | null
+): Promise<SearchResultItem[]> {
+  try {
+    let targetDoc: { id: string; filename: string; doc_category?: string } | null = null
+
+    if (filterDocId) {
+      const { data: docInfo } = await supabase
+        .from('documents')
+        .select('id, filename, doc_category, status')
+        .eq('id', filterDocId)
+        .maybeSingle()
+
+      if (!docInfo || docInfo.status !== 'completed') {
+        return []
+      }
+      targetDoc = {
+        id: docInfo.id,
+        filename: docInfo.filename,
+        doc_category: docInfo.doc_category ?? undefined,
+      }
+    } else {
+      const { data: pageHits } = await supabase
+        .from('document_pages')
+        .select(
+          'document_id, extracted_text, documents!inner(id, filename, doc_category, status, is_locked, updated_at)'
+        )
+        .eq('page_number', pageNum)
+        .eq('documents.status', 'completed')
+        .limit(10)
+
+      if (!Array.isArray(pageHits) || pageHits.length === 0) {
+        return []
+      }
+
+      const hitDocIds = pageHits.map((r) => r.document_id as string)
+      const disallowed = await getDisallowedLockedDocIds(supabase, hitDocIds)
+
+      const keywords = extractSearchKeywords(cleanQuery)
+      const scoredHits = pageHits
+        .filter((r) => !disallowed.has(r.document_id as string))
+        .filter((r) => ((r.extracted_text as string) || '').trim().length > 0)
+        .map((r) => {
+          const rawDoc = r.documents as unknown as
+            | { id: string; filename: string; doc_category?: string; updated_at?: string }
+            | Array<{ id: string; filename: string; doc_category?: string; updated_at?: string }>
+          const docMeta = Array.isArray(rawDoc) ? rawDoc[0] : rawDoc
+          const lowerText = ((r.extracted_text as string) || '').toLowerCase()
+          const lowerName = (docMeta?.filename || '').toLowerCase()
+          const kwScore = keywords.reduce(
+            (acc, kw) => acc + (lowerText.includes(kw) || lowerName.includes(kw) ? 1 : 0),
+            0
+          )
+          const updatedAtMs = docMeta?.updated_at ? Date.parse(docMeta.updated_at) || 0 : 0
+          return { docMeta, kwScore, updatedAtMs }
+        })
+        .filter((item) => Boolean(item.docMeta?.id))
+        .sort((a, b) => b.kwScore - a.kwScore || b.updatedAtMs - a.updatedAtMs)
+
+      if (scoredHits.length > 0 && scoredHits[0].docMeta) {
+        targetDoc = {
+          id: scoredHits[0].docMeta.id,
+          filename: scoredHits[0].docMeta.filename,
+          doc_category: scoredHits[0].docMeta.doc_category ?? undefined,
+        }
+      }
+    }
+
+    if (!targetDoc) {
+      return []
+    }
+
+    const { data: pageRows } = await supabase
+      .from('document_pages')
+      .select('page_number, extracted_text')
+      .eq('document_id', targetDoc.id)
+      .gte('page_number', Math.max(1, pageNum - 1))
+      .lte('page_number', pageNum + 1)
+      .order('page_number', { ascending: true })
+
+    if (!Array.isArray(pageRows) || pageRows.length === 0) {
+      return []
+    }
+
+    const exactPage = pageRows.find((p) => p.page_number === pageNum)
+    if (!exactPage || !(exactPage.extracted_text || '').trim()) {
+      return []
+    }
+
+    const otherPages = pageRows.filter((p) => p.page_number !== pageNum)
+    const orderedPages = [exactPage, ...otherPages]
+
+    return orderedPages
+      .filter((p) => (p.extracted_text || '').trim().length > 0)
+      .map((p, idx) => ({
+        chunk_id: `page_${targetDoc!.id}_${p.page_number}`,
+        document_id: targetDoc!.id,
+        filename: targetDoc!.filename || 'Document',
+        doc_category: targetDoc!.doc_category,
+        page_start: p.page_number,
+        page_end: p.page_number,
+        matching_pages: [p.page_number],
+        chunk_index: idx,
+        content: p.extracted_text,
+        snippet: p.extracted_text.slice(0, 300),
+        score: p.page_number === pageNum ? 1.0 : 0.85,
+        rank_score: p.page_number === pageNum ? 1.0 : 0.85,
+        is_exact_match: true,
+      }))
+  } catch (pageErr) {
+    console.warn(`[Search] Error fetching explicit page ${pageNum}:`, pageErr)
+    return []
+  }
+}
+
+/**
+ * Checks whether document_pages lexical search should run in addition to chunk RPCs
+ * (for example when embeddings failed, are still indexing waves, or have sparse coverage).
+ */
+async function shouldRunPageFallbackSearch(
+  supabase: SupabaseClient,
+  filterDocId: string | null,
+  semanticCount: number,
+  lexicalCount: number
+): Promise<boolean> {
+  if (semanticCount === 0 && lexicalCount === 0) {
+    return true
+  }
+
+  try {
+    if (filterDocId) {
+      const { data: docStatus } = await supabase
+        .from('documents')
+        .select('embedding_status, page_count')
+        .eq('id', filterDocId)
+        .maybeSingle()
+
+      if (!docStatus || docStatus.embedding_status !== 'completed') {
+        return true
+      }
+
+      if (typeof docStatus.page_count === 'number' && docStatus.page_count > 30) {
+        const { count: chunkCount } = await supabase
+          .from('document_chunks')
+          .select('id', { count: 'exact', head: true })
+          .eq('document_id', filterDocId)
+
+        if (typeof chunkCount === 'number' && chunkCount < Math.ceil(docStatus.page_count / 12)) {
+          return true
+        }
+      }
+      return false
+    }
+
+    if (lexicalCount < 4) {
+      return true
+    }
+
+    const { data: unindexedDocs } = await supabase
+      .from('documents')
+      .select('id')
+      .eq('status', 'completed')
+      .neq('embedding_status', 'completed')
+      .limit(1)
+
+    return Array.isArray(unindexedDocs) && unindexedDocs.length > 0
+  } catch {
+    return semanticCount === 0 || lexicalCount === 0
+  }
+}
+
+/**
+ * Scans extracted `document_pages` directly using AND-first + OR-supplemented
+ * keyword ILIKE matching so multi-word queries locate the right section even on unindexed PDFs.
+ */
+async function fetchDocumentPagesLexicalCandidates(
+  supabase: SupabaseClient,
+  cleanQuery: string,
+  intent: QueryIntent,
+  filterDocId: string | null,
+  limit: number
+): Promise<LexicalCandidate[]> {
+  const keywords = extractSearchKeywords(cleanQuery)
+    .map((k) => k.replace(/[%_,()]/g, ''))
+    .filter(Boolean)
+  if (keywords.length === 0) return []
+
+  type PageMatchRow = {
+    document_id: string
+    page_number: number
+    extracted_text: string
+    documents:
+      | { filename?: string; doc_category?: string }
+      | Array<{ filename?: string; doc_category?: string }>
+      | null
+  }
+
+  const collected = new Map<string, PageMatchRow>()
+
+  // For multi-keyword topic queries, intersect top terms first so broad single terms
+  // cannot exhaust the limit before the target section appears.
+  if (keywords.length >= 2 && !intent.isBibliographic) {
+    const andTerms = keywords.slice(0, Math.min(3, keywords.length))
+    let andQuery = supabase
+      .from('document_pages')
+      .select(
+        'document_id, page_number, extracted_text, documents!inner(filename, doc_category, status, is_locked)'
+      )
+      .eq('documents.status', 'completed')
+
+    if (filterDocId) {
+      andQuery = andQuery.eq('document_id', filterDocId)
+    }
+    for (const term of andTerms) {
+      andQuery = andQuery.ilike('extracted_text', `%${term}%`)
+    }
+
+    const { data: andRows } = await andQuery.order('page_number', { ascending: true }).limit(limit)
+    if (Array.isArray(andRows)) {
+      for (const row of andRows as PageMatchRow[]) {
+        collected.set(`${row.document_id}:${row.page_number}`, row)
+      }
+    }
+
+    if (collected.size === 0 && andTerms.length > 2) {
+      let pairQuery = supabase
+        .from('document_pages')
+        .select(
+          'document_id, page_number, extracted_text, documents!inner(filename, doc_category, status, is_locked)'
+        )
+        .eq('documents.status', 'completed')
+        .ilike('extracted_text', `%${keywords[0]}%`)
+        .ilike('extracted_text', `%${keywords[1]}%`)
+
+      if (filterDocId) {
+        pairQuery = pairQuery.eq('document_id', filterDocId)
+      }
+      const { data: pairRows } = await pairQuery.order('page_number', { ascending: true }).limit(limit)
+      if (Array.isArray(pairRows)) {
+        for (const row of pairRows as PageMatchRow[]) {
+          collected.set(`${row.document_id}:${row.page_number}`, row)
+        }
+      }
+    }
+  }
+
+  if (collected.size < limit) {
+    const orFilter = keywords.map((k) => `extracted_text.ilike.%${k}%`).join(',')
+    if (orFilter) {
+      let pageQuery = supabase
+        .from('document_pages')
+        .select(
+          'document_id, page_number, extracted_text, documents!inner(filename, doc_category, status, is_locked)'
+        )
+        .eq('documents.status', 'completed')
+        .or(orFilter)
+        .order('page_number', { ascending: true })
+        .limit(limit)
+
+      if (filterDocId) {
+        pageQuery = pageQuery.eq('document_id', filterDocId)
+      }
+
+      const { data: orRows } = await pageQuery
+      if (Array.isArray(orRows)) {
+        for (const row of orRows as PageMatchRow[]) {
+          const key = `${row.document_id}:${row.page_number}`
+          if (!collected.has(key)) {
+            collected.set(key, row)
+          }
+        }
+      }
+    }
+  }
+
+  if (collected.size === 0) {
+    return []
+  }
+
+  const lowerClean = cleanQuery.toLowerCase()
+  return Array.from(collected.values())
+    .map((row, idx) => {
+      const docMeta = Array.isArray(row.documents) ? row.documents[0] : row.documents
+      const text = row.extracted_text || ''
+      const lowerText = text.toLowerCase()
+      const hitCount = keywords.filter((k) => lowerText.includes(k)).length
+      const exactPhrase = lowerText.includes(lowerClean)
+      return {
+        chunk_id: `page_${row.document_id}_${row.page_number}`,
+        document_id: row.document_id,
+        filename: docMeta?.filename || 'Document',
+        doc_category: docMeta?.doc_category,
+        page_start: row.page_number,
+        page_end: row.page_number,
+        chunk_index: idx,
+        content: text,
+        rank_score: exactPhrase ? 0.9 : 0.1 + hitCount * 0.15,
+        is_exact_match: exactPhrase || hitCount >= Math.min(2, keywords.length),
+      }
+    })
+    .filter((c) => c.content.trim().length > 0)
+    .sort((a, b) => (b.rank_score ?? 0) - (a.rank_score ?? 0))
+    .slice(0, limit)
+}
+
+/**
+ * Adds structured `documents.extracted_data` metadata and meaningful front-matter
+ * pages (`page_number <= 10`) for bibliographic, overview, or single-document fallback queries.
+ */
+async function fetchMetadataAndFrontMatterCandidates(
+  supabase: SupabaseClient,
+  cleanQuery: string,
+  intent: QueryIntent,
+  filterDocId: string | null,
+  hasExistingCandidates: boolean,
+  requestedExplicitPage: number | null,
+  limit: number
+): Promise<LexicalCandidate[]> {
+  if (requestedExplicitPage !== null) {
+    return []
+  }
+
+  const shouldIncludeFrontMatter =
+    intent.isBibliographic || intent.isOverview || (Boolean(filterDocId) && !hasExistingCandidates)
+
+  if (!shouldIncludeFrontMatter) {
+    return []
+  }
+
+  const results: LexicalCandidate[] = []
+
+  let docQuery = supabase
+    .from('documents')
+    .select('id, filename, doc_category, tags, page_count, extracted_data, is_locked')
+    .eq('status', 'completed')
+    .order('updated_at', { ascending: false })
+    .limit(filterDocId ? 1 : 6)
+
+  if (filterDocId) {
+    docQuery = docQuery.eq('id', filterDocId)
+  }
+
+  const { data: docs } = await docQuery
+  if (!Array.isArray(docs) || docs.length === 0) {
+    return []
+  }
+
+  const docIds = docs.map((d) => d.id as string)
+  const disallowed = await getDisallowedLockedDocIds(supabase, docIds)
+  const unlockedDocs = (docs as Array<DocumentMetadataRecord & { id: string }>).filter(
+    (d) => !disallowed.has(d.id)
+  )
+
+  if (unlockedDocs.length === 0) {
+    return []
+  }
+
+  const targetDocs = filterDocId ? unlockedDocs : unlockedDocs.slice(0, 2)
+
+  for (const doc of targetDocs) {
+    const metaText = formatExtractedDataEvidence(doc)
+    if (metaText) {
+      results.push({
+        chunk_id: `meta_${doc.id}`,
+        document_id: doc.id,
+        filename: doc.filename || 'Document',
+        doc_category: doc.doc_category ?? undefined,
+        page_start: 1,
+        page_end: 1,
+        chunk_index: 0,
+        content: metaText,
+        rank_score: intent.isBibliographic || intent.isOverview ? 0.85 : 0.4,
+        is_exact_match: true,
+      })
+    }
+
+    const frontMatterEndPage = intent.isOverview ? 20 : 10
+    const { data: introPages } = await supabase
+      .from('document_pages')
+      .select('page_number, extracted_text')
+      .eq('document_id', doc.id)
+      .lte('page_number', frontMatterEndPage)
+      .order('page_number', { ascending: true })
+
+    if (Array.isArray(introPages) && introPages.length > 0) {
+      const meaningfulPages = introPages.filter(
+        (p) => !isBoilerplateFrontMatter(p.extracted_text)
+      )
+      const cap = filterDocId ? limit : Math.min(4, limit)
+      for (const p of meaningfulPages.slice(0, cap)) {
+        results.push({
+          chunk_id: `page_${doc.id}_${p.page_number}`,
+          document_id: doc.id,
+          filename: doc.filename || 'Document',
+          doc_category: doc.doc_category ?? undefined,
+          page_start: p.page_number,
+          page_end: p.page_number,
+          chunk_index: p.page_number,
+          content: p.extracted_text,
+          rank_score: p.page_number <= 5 ? 0.55 : 0.25,
+          is_exact_match: false,
+        })
+      }
+    }
+  }
+
+  return results
+}
+
+function mergeLexicalCandidates(
+  existing: LexicalCandidate[],
+  additions: LexicalCandidate[]
+): LexicalCandidate[] {
+  const byId = new Map<string, LexicalCandidate>()
+  for (const item of existing) {
+    byId.set(item.chunk_id, item)
+  }
+  for (const item of additions) {
+    const prev = byId.get(item.chunk_id)
+    if (!prev || (item.rank_score ?? 0) > (prev.rank_score ?? 0)) {
+      byId.set(item.chunk_id, item)
+    }
+  }
+  return Array.from(byId.values())
+}
 
 export async function executeHybridSearch(
   supabase: SupabaseClient,
@@ -31,25 +523,30 @@ export async function executeHybridSearch(
       : DEFAULT_SEMANTIC_SIMILARITY_THRESHOLD
 
   if (filterDocId) {
-    const { data: docCheck } = await supabase
-      .from('documents')
-      .select('id, is_locked')
-      .eq('id', filterDocId)
-      .maybeSingle()
+    const disallowed = await getDisallowedLockedDocIds(supabase, [filterDocId])
+    if (disallowed.has(filterDocId)) {
+      return []
+    }
+  }
 
-    if (docCheck?.is_locked) {
-      const {
-        data: { user },
-      } = await supabase.auth.getUser()
+  const requestedPage =
+    options.explicitPageNumber !== undefined
+      ? options.explicitPageNumber
+      : extractExplicitPageNumber(cleanQuery)
+  const intent = detectQueryIntent(cleanQuery)
+  const resultLimit = options.limit || 8
 
-      if (!user) {
-        return []
-      }
-
-      const hasLease = await hasActiveBiometricLease(user.id, filterDocId)
-      if (!hasLease) {
-        return []
-      }
+  let explicitPageCandidates: SearchResultItem[] = []
+  if (requestedPage !== null) {
+    explicitPageCandidates = await fetchExplicitPageCandidates(
+      supabase,
+      requestedPage,
+      cleanQuery,
+      filterDocId
+    )
+    // For pure explicit page requests (no additional topic words), return only the requested page neighborhood.
+    if (explicitPageCandidates.length > 0 && !hasTopicTermsBeyondPageRef(cleanQuery)) {
+      return explicitPageCandidates.slice(0, resultLimit)
     }
   }
 
@@ -63,80 +560,6 @@ export async function executeHybridSearch(
   }
 
   let semanticCandidates: SemanticCandidate[] = []
-
-  let explicitPageCandidates: SearchResultItem[] = []
-  const pageMatch = cleanQuery.match(/(?:(?:pages?|pg|p\.?|page\s*no\.?|page\s*number)\s*(\d+)|(\d+)(?:st|nd|rd|th)?\s*pages?)\b/i)
-  if (pageMatch) {
-    const pageNum = parseInt(pageMatch[1] || pageMatch[2], 10)
-    if (!isNaN(pageNum) && pageNum > 0) {
-      let targetDocId = filterDocId
-      if (!targetDocId) {
-        try {
-          const {
-            data: { user },
-          } = await supabase.auth.getUser()
-          if (user) {
-            const { data: userDocs } = await supabase
-              .from('documents')
-              .select('id, filename, doc_category')
-              .eq('user_id', user.id)
-              .eq('status', 'completed')
-              .order('updated_at', { ascending: false })
-              .limit(1)
-
-            if (userDocs && userDocs.length === 1) {
-              targetDocId = userDocs[0].id
-            }
-          }
-        } catch {}
-      }
-
-      if (targetDocId) {
-        try {
-          const { data: pageRows } = await supabase
-            .from('document_pages')
-            .select('page_number, extracted_text')
-            .eq('document_id', targetDocId)
-            .gte('page_number', Math.max(1, pageNum - 1))
-            .lte('page_number', pageNum + 1)
-            .order('page_number', { ascending: true })
-
-          if (Array.isArray(pageRows) && pageRows.length > 0) {
-            const { data: docInfo } = await supabase
-              .from('documents')
-              .select('filename, doc_category')
-              .eq('id', targetDocId)
-              .single()
-
-            const exactPage = pageRows.find((p) => p.page_number === pageNum)
-            const otherPages = pageRows.filter((p) => p.page_number !== pageNum)
-            const orderedPages = exactPage ? [exactPage, ...otherPages] : pageRows
-
-            explicitPageCandidates = orderedPages
-              .filter((p) => (p.extracted_text || '').trim().length > 0)
-              .map((p, idx) => ({
-                chunk_id: `page_${p.page_number}`,
-                document_id: targetDocId!,
-                filename: docInfo?.filename || 'Document',
-                doc_category: docInfo?.doc_category,
-                page_start: p.page_number,
-                page_end: p.page_number,
-                matching_pages: [p.page_number],
-                chunk_index: idx,
-                content: p.extracted_text,
-                snippet: p.extracted_text.slice(0, 300),
-                score: p.page_number === pageNum ? 1.0 : 0.85,
-                rank_score: p.page_number === pageNum ? 1.0 : 0.85,
-                is_exact_match: true,
-              }))
-          }
-        } catch (pageErr) {
-          console.warn(`[Search] Error fetching explicit page ${pageNum}:`, pageErr)
-        }
-      }
-    }
-  }
-
   if (queryEmbedding) {
     const { data, error } = await supabase.rpc('match_document_chunks', {
       p_query_embedding: JSON.stringify(queryEmbedding),
@@ -153,7 +576,6 @@ export async function executeHybridSearch(
   }
 
   let lexicalCandidates: LexicalCandidate[] = []
-
   const { data: lexData, error: lexError } = await supabase.rpc('search_document_chunks_lexical', {
     p_query_text: cleanQuery,
     p_match_count: CANDIDATE_LIMIT,
@@ -166,13 +588,8 @@ export async function executeHybridSearch(
     console.warn(`[Search] search_document_chunks_lexical RPC error:`, lexError.message)
   }
 
-  if (semanticCandidates.length === 0 && lexicalCandidates.length === 0) {
-
-    const strippedQuery = cleanQuery
-      .replace(/^(what (is|are|were|was)|can you (explain|summarize|tell me about)|summarize (the|my)?|list (any|the)?|give me (an?|the)?)\s+/gi, '')
-      .replace(/\s+(across my documents|in this document|in my vault|from the (uploaded )?documents?)\b/gi, '')
-      .trim()
-
+  if (lexicalCandidates.length === 0) {
+    const strippedQuery = stripConversationalWrapper(cleanQuery)
     if (strippedQuery && strippedQuery.length >= 3 && strippedQuery !== cleanQuery) {
       const { data: retryLexData } = await supabase.rpc('search_document_chunks_lexical', {
         p_query_text: strippedQuery,
@@ -183,139 +600,79 @@ export async function executeHybridSearch(
         lexicalCandidates = retryLexData
       }
     }
+  }
 
-    if (lexicalCandidates.length === 0) {
-      try {
-        const stopWords = new Set([
-          'what', 'when', 'where', 'which', 'whose', 'this', 'that', 'these', 'those',
-          'with', 'from', 'about', 'into', 'your', 'book', 'document', 'documents',
-          'page', 'pages', 'tell', 'explain', 'summarize', 'find', 'show', 'list', 'give',
-        ])
-        const sourceText = strippedQuery && strippedQuery.length >= 3 ? strippedQuery : cleanQuery
-        const keywords = Array.from(
-          new Set(
-            sourceText
-              .toLowerCase()
-              .replace(/[^\p{L}\p{N}\s-]/gu, ' ')
-              .split(/\s+/)
-              .map((w) => w.trim())
-              .filter((w) => w.length >= 3 && !stopWords.has(w))
-          )
-        ).slice(0, 4)
+  const runPageFallback = await shouldRunPageFallbackSearch(
+    supabase,
+    filterDocId,
+    semanticCandidates.length,
+    lexicalCandidates.length
+  )
 
-        if (keywords.length > 0) {
-          const orFilter = keywords
-            .map((k) => `extracted_text.ilike.%${k.replace(/[%_,()]/g, '')}%`)
-            .filter(Boolean)
-            .join(',')
-
-          if (orFilter) {
-            let pageQuery = supabase
-              .from('document_pages')
-              .select('document_id, page_number, extracted_text, documents!inner(filename, doc_category, status)')
-              .eq('documents.status', 'completed')
-              .or(orFilter)
-              .limit(options.limit || 12)
-
-            if (filterDocId) {
-              pageQuery = pageQuery.eq('document_id', filterDocId)
-            }
-
-            const { data: matchedPages } = await pageQuery
-            if (Array.isArray(matchedPages) && matchedPages.length > 0) {
-              const lowerClean = cleanQuery.toLowerCase()
-              lexicalCandidates = matchedPages
-                .map((row, idx) => {
-                  const rawDoc = row.documents as
-                    | { filename?: string; doc_category?: string }
-                    | Array<{ filename?: string; doc_category?: string }>
-                    | null
-                  const docMeta = Array.isArray(rawDoc) ? rawDoc[0] : rawDoc
-                  const text = row.extracted_text || ''
-                  const lowerText = text.toLowerCase()
-                  const hitCount = keywords.filter((k) => lowerText.includes(k)).length
-                  const exactPhrase = lowerText.includes(lowerClean)
-                  return {
-                    chunk_id: `page_${row.document_id}_${row.page_number}`,
-                    document_id: row.document_id,
-                    filename: docMeta?.filename || 'Document',
-                    doc_category: docMeta?.doc_category,
-                    page_start: row.page_number,
-                    page_end: row.page_number,
-                    chunk_index: idx,
-                    content: text,
-                    rank_score: exactPhrase ? 0.9 : 0.1 + hitCount * 0.15,
-                    is_exact_match: exactPhrase || hitCount === keywords.length,
-                  }
-                })
-                .filter((c) => c.content.trim().length > 0)
-                .sort((a, b) => (b.rank_score ?? 0) - (a.rank_score ?? 0))
-            }
-          }
-        }
-      } catch (pageSearchErr) {
-        console.warn('[Search] document_pages lexical fallback failed:', pageSearchErr)
-      }
+  if (runPageFallback) {
+    try {
+      const pageHits = await fetchDocumentPagesLexicalCandidates(
+        supabase,
+        cleanQuery,
+        intent,
+        filterDocId,
+        Math.max(12, resultLimit)
+      )
+      lexicalCandidates = mergeLexicalCandidates(lexicalCandidates, pageHits)
+    } catch (pageSearchErr) {
+      console.warn('[Search] document_pages lexical fallback failed:', pageSearchErr)
     }
+  }
 
-    if (lexicalCandidates.length === 0 && filterDocId) {
-      const { data: docFallbackChunks } = await supabase
-        .from('document_chunks')
-        .select('id, document_id, page_start, page_end, chunk_index, content')
-        .eq('document_id', filterDocId)
-        .order('chunk_index', { ascending: true })
-        .limit(options.limit || 8)
+  // Add metadata & front-matter pages for bibliographic/summary queries or unindexed single-doc fallbacks.
+  try {
+    const metaAndIntroHits = await fetchMetadataAndFrontMatterCandidates(
+      supabase,
+      cleanQuery,
+      intent,
+      filterDocId,
+      semanticCandidates.length > 0 || lexicalCandidates.length > 0,
+      requestedPage,
+      resultLimit
+    )
+    lexicalCandidates = mergeLexicalCandidates(lexicalCandidates, metaAndIntroHits)
+  } catch (metaErr) {
+    console.warn('[Search] metadata/front-matter enrichment failed:', metaErr)
+  }
 
-      if (Array.isArray(docFallbackChunks) && docFallbackChunks.length > 0) {
-        const { data: docInfo } = await supabase
-          .from('documents')
-          .select('filename, doc_category')
-          .eq('id', filterDocId)
-          .single()
+  // Only fall back to early document chunks if NO explicit page was requested and nothing matched.
+  if (
+    requestedPage === null &&
+    semanticCandidates.length === 0 &&
+    lexicalCandidates.length === 0 &&
+    filterDocId
+  ) {
+    const { data: docFallbackChunks } = await supabase
+      .from('document_chunks')
+      .select('id, document_id, page_start, page_end, chunk_index, content')
+      .eq('document_id', filterDocId)
+      .order('chunk_index', { ascending: true })
+      .limit(resultLimit)
 
-        lexicalCandidates = docFallbackChunks.map((c) => ({
-          chunk_id: c.id,
-          document_id: c.document_id,
-          filename: docInfo?.filename || 'Document',
-          doc_category: docInfo?.doc_category,
-          page_start: c.page_start,
-          page_end: c.page_end,
-          chunk_index: c.chunk_index,
-          content: c.content,
-          rank_score: 0.1,
-          is_exact_match: false,
-        }))
-      } else {
-        const { data: introPages } = await supabase
-          .from('document_pages')
-          .select('page_number, extracted_text')
-          .eq('document_id', filterDocId)
-          .lte('page_number', 10)
-          .order('page_number', { ascending: true })
+    if (Array.isArray(docFallbackChunks) && docFallbackChunks.length > 0) {
+      const { data: docInfo } = await supabase
+        .from('documents')
+        .select('filename, doc_category')
+        .eq('id', filterDocId)
+        .single()
 
-        if (Array.isArray(introPages) && introPages.length > 0) {
-          const { data: docInfo } = await supabase
-            .from('documents')
-            .select('filename, doc_category')
-            .eq('id', filterDocId)
-            .single()
-
-          const meaningfulPages = introPages.filter((p) => (p.extracted_text || '').trim().length > 30)
-
-          lexicalCandidates = meaningfulPages.slice(0, options.limit || 8).map((p, idx) => ({
-            chunk_id: `page_${p.page_number}`,
-            document_id: filterDocId,
-            filename: docInfo?.filename || 'Document',
-            doc_category: docInfo?.doc_category,
-            page_start: p.page_number,
-            page_end: p.page_number,
-            chunk_index: idx,
-            content: p.extracted_text,
-            rank_score: 0.15,
-            is_exact_match: false,
-          }))
-        }
-      }
+      lexicalCandidates = docFallbackChunks.map((c) => ({
+        chunk_id: c.id,
+        document_id: c.document_id,
+        filename: docInfo?.filename || 'Document',
+        doc_category: docInfo?.doc_category,
+        page_start: c.page_start,
+        page_end: c.page_end,
+        chunk_index: c.chunk_index,
+        content: c.content,
+        rank_score: 0.1,
+        is_exact_match: false,
+      }))
     }
   }
 
@@ -326,57 +683,71 @@ export async function executeHybridSearch(
     ])
   )
 
-  if (candidateDocIds.length > 0) {
-    const { data: lockedDocs } = await supabase
-      .from('documents')
-      .select('id')
-      .in('id', candidateDocIds)
-      .eq('is_locked', true)
-
-    if (lockedDocs && lockedDocs.length > 0) {
-      const {
-        data: { user },
-      } = await supabase.auth.getUser()
-
-      const allowedDocIds = new Set<string>()
-      if (user) {
-        for (const doc of lockedDocs) {
-          const hasLease = await hasActiveBiometricLease(user.id, doc.id)
-          if (hasLease) {
-            allowedDocIds.add(doc.id)
-          }
-        }
-      }
-
-      const lockedDisallowed = new Set(
-        lockedDocs.map((d) => d.id).filter((id) => !allowedDocIds.has(id))
-      )
-
-      if (lockedDisallowed.size > 0) {
-        semanticCandidates = semanticCandidates.filter(
-          (c) => !lockedDisallowed.has(c.document_id)
-        )
-        lexicalCandidates = lexicalCandidates.filter(
-          (c) => !lockedDisallowed.has(c.document_id)
-        )
-      }
-    }
+  const disallowedDocIds = await getDisallowedLockedDocIds(supabase, candidateDocIds)
+  if (disallowedDocIds.size > 0) {
+    semanticCandidates = semanticCandidates.filter((c) => !disallowedDocIds.has(c.document_id))
+    lexicalCandidates = lexicalCandidates.filter((c) => !disallowedDocIds.has(c.document_id))
   }
 
-  const documentResults = fuseAndFilterSearchResults(
+  // Guard explicit missing-page requests: never return low-confidence semantic front pages as fake matches.
+  if (requestedPage !== null && explicitPageCandidates.length === 0 && !hasTopicTermsBeyondPageRef(cleanQuery)) {
+    return []
+  }
+
+  let documentResults = fuseAndFilterSearchResults(
     semanticCandidates,
     lexicalCandidates,
     cleanQuery,
     { ...options, minSimilarity }
   )
 
+  // Two-pass conceptual relaxation: if strict >= 0.65 returned zero hits and no lexical match succeeded,
+  // re-query vectors at 0.50 so paraphrased technical/math questions still retrieve the best passages.
+  if (
+    documentResults.length === 0 &&
+    queryEmbedding &&
+    options.minSimilarity === undefined &&
+    explicitPageCandidates.length === 0
+  ) {
+    const RELAXED_THRESHOLD = 0.5
+    const { data: relaxedData, error: relaxedErr } = await supabase.rpc('match_document_chunks', {
+      p_query_embedding: JSON.stringify(queryEmbedding),
+      p_match_count: CANDIDATE_LIMIT,
+      p_similarity_threshold: RELAXED_THRESHOLD,
+      p_filter_document_id: filterDocId,
+    })
+
+    if (!relaxedErr && Array.isArray(relaxedData) && relaxedData.length > 0) {
+      const relaxedDocIds = Array.from(
+        new Set((relaxedData as SemanticCandidate[]).map((c) => c.document_id))
+      )
+      const relaxedDisallowed = await getDisallowedLockedDocIds(supabase, relaxedDocIds)
+      const filteredRelaxed = (relaxedData as SemanticCandidate[]).filter(
+        (c) => !relaxedDisallowed.has(c.document_id)
+      )
+      if (filteredRelaxed.length > 0) {
+        semanticCandidates = filteredRelaxed
+        documentResults = fuseAndFilterSearchResults(
+          semanticCandidates,
+          lexicalCandidates,
+          cleanQuery,
+          { ...options, minSimilarity: RELAXED_THRESHOLD }
+        )
+      }
+    }
+  }
+
   console.log(
     `[Search] queryLength=${cleanQuery.length} semanticCandidates=${semanticCandidates.length} lexicalCandidates=${lexicalCandidates.length} finalDocumentResults=${documentResults.length}`
   )
 
   if (explicitPageCandidates.length > 0) {
-    const combined = [...explicitPageCandidates, ...documentResults]
-    return combined.slice(0, options.limit || 8)
+    const seen = new Set(explicitPageCandidates.map((p) => p.chunk_id))
+    const merged = [
+      ...explicitPageCandidates,
+      ...documentResults.filter((r) => !seen.has(r.chunk_id)),
+    ]
+    return merged.slice(0, resultLimit)
   }
 
   return documentResults

@@ -401,6 +401,9 @@ export default function AskAiPage() {
                 if (data.conversation.document?.filename) {
                   setSelectedDocName(data.conversation.document.filename)
                 }
+              } else if (data.conversation) {
+                setSelectedDocId(undefined)
+                setSelectedDocName(undefined)
               }
             }
           }
@@ -483,6 +486,9 @@ export default function AskAiPage() {
     if (conv.document_id) {
       setSelectedDocId(conv.document_id)
       setSelectedDocName(conv.document?.filename)
+    } else {
+      setSelectedDocId(undefined)
+      setSelectedDocName(undefined)
     }
     updateUrlParams(conv.id, conv.document_id || undefined, conv.document?.filename)
     setShowHistoryPanel(false)
@@ -896,7 +902,12 @@ export default function AskAiPage() {
                 <option value="">All Documents in Vault</option>
                 {userDocs.map((doc) => (
                   <option key={doc.id} value={doc.id}>
-                    {doc.filename} {doc.embedding_status === 'completed' ? '' : '(Indexing Pending)'}
+                    {doc.filename}{' '}
+                    {doc.embedding_status === 'completed'
+                      ? ''
+                      : doc.embedding_status === 'failed'
+                        ? '(Page Search Only)'
+                        : '(Indexing...)'}
                   </option>
                 ))}
               </select>
