@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "node --max-http-header-size=65536 node_modules/next/dist/bin/next start",
     "lint": "eslint",
-    "test": "node tests/test_bulk_upload_suite.mjs && node tests/test_optimization_suite.js && node tests/test_hybrid_search_relevance.mjs && node tests/test_ask_ai_suite.mjs && node tests/test_pdf_limits_suite.mjs && node tests/test_pdf_splitting_suite.mjs && node tests/test_hybrid_pdf_pipeline.mjs && node tests/test_ask_ai_bugfixes_suite.mjs && node tests/test_ask_ai_rootcause_fixes.mjs && node tests/test_conversation_persistence_suite.mjs && node tests/test_deepgram_speech_suite.mjs && node tests/test_provider_evaluation_suite.mjs && node tests/test_vault_mfa_suite.mjs && node tests/test_biometric_vault_suite.mjs && node tests/test_redirect_verification.mjs && node tests/test_seo_verification.mjs",
+    "test": "node tests/test_bulk_upload_suite.mjs && node tests/test_optimization_suite.js && node tests/test_hybrid_search_relevance.mjs && node tests/test_ask_ai_suite.mjs && node tests/test_pdf_limits_suite.mjs && node tests/test_pdf_splitting_suite.mjs && node tests/test_hybrid_pdf_pipeline.mjs && node tests/test_ask_ai_bugfixes_suite.mjs && node tests/test_ask_ai_rootcause_fixes.mjs && node tests/test_conversation_persistence_suite.mjs && node tests/test_deepgram_speech_suite.mjs && node tests/test_provider_evaluation_suite.mjs && node tests/test_vault_mfa_suite.mjs && node tests/test_biometric_vault_suite.mjs && node tests/test_redirect_verification.mjs && node tests/test_seo_verification.mjs && node tests/test_ai_usage_intelligence_suite.mjs",
     "test:bulk": "node tests/test_bulk_upload_suite.mjs",
     "test:opt": "node tests/test_optimization_suite.js",
     "test:relevance": "node tests/test_hybrid_search_relevance.mjs",
@@ -26,7 +26,8 @@
     "test:razorpay": "node tests/test_razorpay_checkout_suite.mjs",
     "test:admin": "node tests/test_admin_auth_suite.mjs",
     "test:r2": "node tests/test_r2_storage_suite.mjs",
-    "test:universal": "node tests/test_universal_file_system.mjs"
+    "test:universal": "node tests/test_universal_file_system.mjs",
+    "test:ai-usage": "node tests/test_ai_usage_intelligence_suite.mjs"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1168.0",

@@ -1,5 +1,16 @@
 import 'server-only'
 import { DeepgramClient } from '@deepgram/sdk'
+import type { TelemetryContext } from '../ai/providers/types.ts'
+import {
+  createTelemetryRequestId,
+  recordAiAttempt,
+  startAiAttempt,
+} from '../ai/telemetry/recorder.ts'
+import {
+  classifyProviderError,
+  extractDeepgramSttUsage,
+  extractDeepgramTtsUsage,
+} from '../ai/telemetry/usage-extractors.ts'
 import {
   MAX_AUDIO_BYTES,
   MIN_AUDIO_BYTES,
@@ -56,7 +67,7 @@ export function getDeepgramApiKey(serviceType: 'stt' | 'tts' = 'stt'): string {
 export async function transcribeAudio(
   audioBuffer: Buffer,
   mimeType: string = 'audio/webm',
-  options: { model?: string; language?: string } = {}
+  options: { model?: string; language?: string; telemetry?: TelemetryContext } = {}
 ): Promise<{ transcript: string; confidence: number; wordsCount: number }> {
   if (!audioBuffer || audioBuffer.length === 0) {
     throw new Error('Audio recording buffer is empty.')
@@ -78,6 +89,27 @@ export async function transcribeAudio(
   const apiKey = getDeepgramApiKey('stt')
   const model = options.model || process.env.DEEPGRAM_STT_MODEL || DEFAULT_STT_MODEL
   const cleanMimeType = mimeType.split(';')[0].trim()
+  const telemetry = options.telemetry
+  const requestId = createTelemetryRequestId(telemetry?.requestId)
+  const feature = telemetry?.feature || 'audio_stt'
+  const triggerSource = telemetry?.triggerSource || 'audio_transcribe'
+
+  const sdkStart = Date.now()
+  await startAiAttempt({
+    requestId,
+    attemptNumber: 1,
+    userId: telemetry?.userId,
+    documentId: telemetry?.documentId,
+    billingTier: telemetry?.billingTier,
+    provider: 'deepgram',
+    requestedModel: model,
+    actualModel: model,
+    feature,
+    operationType: 'speech_to_text',
+    triggerSource,
+    isFallback: false,
+    isByok: Boolean(telemetry?.isByok),
+  })
 
   try {
     const deepgram = new DeepgramClient({ apiKey })
@@ -89,7 +121,9 @@ export async function transcribeAudio(
       ...(options.language ? { language: options.language } : {}),
     })
 
+    const durationMs = Date.now() - sdkStart
     const payload = response as unknown as {
+      metadata?: { duration?: number }
       results?: {
         channels?: Array<{
           alternatives?: Array<{
@@ -100,6 +134,7 @@ export async function transcribeAudio(
         }>
       }
       data?: {
+        metadata?: { duration?: number }
         results?: {
           channels?: Array<{
             alternatives?: Array<{
@@ -110,6 +145,30 @@ export async function transcribeAudio(
           }>
         }
       }
+    }
+
+    const sttMetaPayload = payload.metadata ? payload : payload.data
+    const usage = extractDeepgramSttUsage(sttMetaPayload)
+    const outcome = await recordAiAttempt({
+      requestId,
+      attemptNumber: 1,
+      userId: telemetry?.userId,
+      documentId: telemetry?.documentId,
+      billingTier: telemetry?.billingTier,
+      provider: 'deepgram',
+      requestedModel: model,
+      actualModel: model,
+      feature,
+      operationType: 'speech_to_text',
+      triggerSource,
+      isFallback: false,
+      isByok: Boolean(telemetry?.isByok),
+      requestStatus: 'completed',
+      usage,
+      durationMs,
+    })
+    if (telemetry?._totals) {
+      telemetry._totals.costUsd += outcome.estimatedCostUsd ?? 0
     }
 
     const results = payload.results || payload.data?.results
@@ -126,10 +185,51 @@ export async function transcribeAudio(
       wordsCount,
     }
   } catch (sdkError: unknown) {
+    const sdkDuration = Date.now() - sdkStart
+    const classifiedSdk = classifyProviderError(sdkError)
+    await recordAiAttempt({
+      requestId,
+      attemptNumber: 1,
+      userId: telemetry?.userId,
+      documentId: telemetry?.documentId,
+      billingTier: telemetry?.billingTier,
+      provider: 'deepgram',
+      requestedModel: model,
+      actualModel: model,
+      feature,
+      operationType: 'speech_to_text',
+      triggerSource,
+      isFallback: false,
+      isByok: Boolean(telemetry?.isByok),
+      requestStatus: 'failed',
+      usage: null,
+      durationMs: sdkDuration,
+      httpStatus: classifiedSdk.httpStatus,
+      errorCode: classifiedSdk.errorCode,
+      errorSummary: classifiedSdk.errorSummary,
+    })
+
     console.warn(
       '[Deepgram] SDK transcribeFile fallback to REST API:',
       sdkError instanceof Error ? sdkError.message : sdkError
     )
+
+    const restStart = Date.now()
+    await startAiAttempt({
+      requestId,
+      attemptNumber: 2,
+      userId: telemetry?.userId,
+      documentId: telemetry?.documentId,
+      billingTier: telemetry?.billingTier,
+      provider: 'deepgram',
+      requestedModel: model,
+      actualModel: model,
+      feature,
+      operationType: 'speech_to_text_rest',
+      triggerSource,
+      isFallback: true,
+      isByok: Boolean(telemetry?.isByok),
+    })
 
     const params = new URLSearchParams({
       model,
@@ -140,36 +240,112 @@ export async function transcribeAudio(
       params.set('language', options.language)
     }
 
-    const restResponse = await fetch(`https://api.deepgram.com/v1/listen?${params.toString()}`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Token ${apiKey}`,
-        'Content-Type': cleanMimeType || 'application/octet-stream',
-      },
-      body: new Uint8Array(audioBuffer),
-    })
+    try {
+      const restResponse = await fetch(`https://api.deepgram.com/v1/listen?${params.toString()}`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Token ${apiKey}`,
+          'Content-Type': cleanMimeType || 'application/octet-stream',
+        },
+        body: new Uint8Array(audioBuffer),
+      })
 
-    if (!restResponse.ok) {
-      const errorText = await restResponse.text().catch(() => '')
-      throw new Error(
-        `Deepgram STT API responded with HTTP ${restResponse.status}: ${
-          errorText || restResponse.statusText
-        }`
-      )
-    }
+      const restDuration = Date.now() - restStart
 
-    const restData = await restResponse.json()
-    const firstAlternative = restData?.results?.channels?.[0]?.alternatives?.[0]
-    const rawTranscript = firstAlternative?.transcript || ''
-    const confidence = firstAlternative?.confidence ?? 0
-    const wordsCount =
-      firstAlternative?.words?.length ??
-      (rawTranscript.trim() ? rawTranscript.trim().split(/\s+/).length : 0)
+      if (!restResponse.ok) {
+        const errorText = await restResponse.text().catch(() => '')
+        const err = new Error(
+          `Deepgram STT API responded with HTTP ${restResponse.status}: ${
+            errorText || restResponse.statusText
+          }`
+        )
+        const classifiedRest = classifyProviderError({ status: restResponse.status, message: errorText })
+        await recordAiAttempt({
+          requestId,
+          attemptNumber: 2,
+          userId: telemetry?.userId,
+          documentId: telemetry?.documentId,
+          billingTier: telemetry?.billingTier,
+          provider: 'deepgram',
+          requestedModel: model,
+          actualModel: model,
+          feature,
+          operationType: 'speech_to_text_rest',
+          triggerSource,
+          isFallback: true,
+          isByok: Boolean(telemetry?.isByok),
+          requestStatus: 'failed',
+          usage: null,
+          durationMs: restDuration,
+          httpStatus: restResponse.status,
+          errorCode: classifiedRest.errorCode,
+          errorSummary: classifiedRest.errorSummary,
+        })
+        throw err
+      }
 
-    return {
-      transcript: rawTranscript.trim(),
-      confidence,
-      wordsCount,
+      const restData = await restResponse.json()
+      const restUsage = extractDeepgramSttUsage(restData)
+      const outcome = await recordAiAttempt({
+        requestId,
+        attemptNumber: 2,
+        userId: telemetry?.userId,
+        documentId: telemetry?.documentId,
+        billingTier: telemetry?.billingTier,
+        provider: 'deepgram',
+        requestedModel: model,
+        actualModel: model,
+        feature,
+        operationType: 'speech_to_text_rest',
+        triggerSource,
+        isFallback: true,
+        isByok: Boolean(telemetry?.isByok),
+        requestStatus: 'completed',
+        usage: restUsage,
+        durationMs: restDuration,
+      })
+      if (telemetry?._totals) {
+        telemetry._totals.costUsd += outcome.estimatedCostUsd ?? 0
+      }
+
+      const firstAlternative = restData?.results?.channels?.[0]?.alternatives?.[0]
+      const rawTranscript = firstAlternative?.transcript || ''
+      const confidence = firstAlternative?.confidence ?? 0
+      const wordsCount =
+        firstAlternative?.words?.length ??
+        (rawTranscript.trim() ? rawTranscript.trim().split(/\s+/).length : 0)
+
+      return {
+        transcript: rawTranscript.trim(),
+        confidence,
+        wordsCount,
+      }
+    } catch (restErr) {
+      if (!(restErr instanceof Error && restErr.message.includes('Deepgram STT API responded with HTTP'))) {
+        const classified = classifyProviderError(restErr)
+        await recordAiAttempt({
+          requestId,
+          attemptNumber: 2,
+          userId: telemetry?.userId,
+          documentId: telemetry?.documentId,
+          billingTier: telemetry?.billingTier,
+          provider: 'deepgram',
+          requestedModel: model,
+          actualModel: model,
+          feature,
+          operationType: 'speech_to_text_rest',
+          triggerSource,
+          isFallback: true,
+          isByok: Boolean(telemetry?.isByok),
+          requestStatus: 'failed',
+          usage: null,
+          durationMs: Date.now() - restStart,
+          httpStatus: classified.httpStatus,
+          errorCode: classified.errorCode,
+          errorSummary: classified.errorSummary,
+        })
+      }
+      throw restErr
     }
   }
 }
@@ -177,8 +353,32 @@ export async function transcribeAudio(
 async function synthesizeSingleChunk(
   textChunk: string,
   apiKey: string,
-  voice: string
+  voice: string,
+  telemetry?: TelemetryContext,
+  chunkIndex: number = 0
 ): Promise<Buffer> {
+  const requestId = createTelemetryRequestId(chunkIndex === 0 ? telemetry?.requestId : undefined)
+  const feature = telemetry?.feature || 'audio_tts'
+  const triggerSource = telemetry?.triggerSource || 'audio_synthesize'
+  const usage = extractDeepgramTtsUsage(textChunk.length)
+
+  const sdkStart = Date.now()
+  await startAiAttempt({
+    requestId,
+    attemptNumber: 1,
+    userId: telemetry?.userId,
+    documentId: telemetry?.documentId,
+    billingTier: telemetry?.billingTier,
+    provider: 'deepgram',
+    requestedModel: voice,
+    actualModel: voice,
+    feature,
+    operationType: 'text_to_speech',
+    triggerSource,
+    isFallback: false,
+    isByok: Boolean(telemetry?.isByok),
+  })
+
   try {
     const deepgram = new DeepgramClient({ apiKey })
     const binaryResponse = await deepgram.speak.v1.audio.generate({
@@ -187,12 +387,74 @@ async function synthesizeSingleChunk(
     })
 
     const arrayBuf = await binaryResponse.arrayBuffer()
+    const durationMs = Date.now() - sdkStart
+    const outcome = await recordAiAttempt({
+      requestId,
+      attemptNumber: 1,
+      userId: telemetry?.userId,
+      documentId: telemetry?.documentId,
+      billingTier: telemetry?.billingTier,
+      provider: 'deepgram',
+      requestedModel: voice,
+      actualModel: voice,
+      feature,
+      operationType: 'text_to_speech',
+      triggerSource,
+      isFallback: false,
+      isByok: Boolean(telemetry?.isByok),
+      requestStatus: 'completed',
+      usage,
+      durationMs,
+    })
+    if (telemetry?._totals) {
+      telemetry._totals.costUsd += outcome.estimatedCostUsd ?? 0
+    }
     return Buffer.from(arrayBuf)
   } catch (sdkError: unknown) {
+    const classifiedSdk = classifyProviderError(sdkError)
+    await recordAiAttempt({
+      requestId,
+      attemptNumber: 1,
+      userId: telemetry?.userId,
+      documentId: telemetry?.documentId,
+      billingTier: telemetry?.billingTier,
+      provider: 'deepgram',
+      requestedModel: voice,
+      actualModel: voice,
+      feature,
+      operationType: 'text_to_speech',
+      triggerSource,
+      isFallback: false,
+      isByok: Boolean(telemetry?.isByok),
+      requestStatus: 'failed',
+      usage: null,
+      durationMs: Date.now() - sdkStart,
+      httpStatus: classifiedSdk.httpStatus,
+      errorCode: classifiedSdk.errorCode,
+      errorSummary: classifiedSdk.errorSummary,
+    })
+
     console.warn(
       '[Deepgram] SDK speak fallback to REST API:',
       sdkError instanceof Error ? sdkError.message : sdkError
     )
+
+    const restStart = Date.now()
+    await startAiAttempt({
+      requestId,
+      attemptNumber: 2,
+      userId: telemetry?.userId,
+      documentId: telemetry?.documentId,
+      billingTier: telemetry?.billingTier,
+      provider: 'deepgram',
+      requestedModel: voice,
+      actualModel: voice,
+      feature,
+      operationType: 'text_to_speech_rest',
+      triggerSource,
+      isFallback: true,
+      isByok: Boolean(telemetry?.isByok),
+    })
 
     const params = new URLSearchParams({
       model: voice,
@@ -207,8 +469,32 @@ async function synthesizeSingleChunk(
       body: JSON.stringify({ text: textChunk }),
     })
 
+    const restDuration = Date.now() - restStart
+
     if (!restResponse.ok) {
       const errorText = await restResponse.text().catch(() => '')
+      const classifiedRest = classifyProviderError({ status: restResponse.status, message: errorText })
+      await recordAiAttempt({
+        requestId,
+        attemptNumber: 2,
+        userId: telemetry?.userId,
+        documentId: telemetry?.documentId,
+        billingTier: telemetry?.billingTier,
+        provider: 'deepgram',
+        requestedModel: voice,
+        actualModel: voice,
+        feature,
+        operationType: 'text_to_speech_rest',
+        triggerSource,
+        isFallback: true,
+        isByok: Boolean(telemetry?.isByok),
+        requestStatus: 'failed',
+        usage: null,
+        durationMs: restDuration,
+        httpStatus: restResponse.status,
+        errorCode: classifiedRest.errorCode,
+        errorSummary: classifiedRest.errorSummary,
+      })
       throw new Error(
         `Deepgram TTS API responded with HTTP ${restResponse.status}: ${
           errorText || restResponse.statusText
@@ -217,13 +503,34 @@ async function synthesizeSingleChunk(
     }
 
     const arrayBuf = await restResponse.arrayBuffer()
+    const outcome = await recordAiAttempt({
+      requestId,
+      attemptNumber: 2,
+      userId: telemetry?.userId,
+      documentId: telemetry?.documentId,
+      billingTier: telemetry?.billingTier,
+      provider: 'deepgram',
+      requestedModel: voice,
+      actualModel: voice,
+      feature,
+      operationType: 'text_to_speech_rest',
+      triggerSource,
+      isFallback: true,
+      isByok: Boolean(telemetry?.isByok),
+      requestStatus: 'completed',
+      usage,
+      durationMs: restDuration,
+    })
+    if (telemetry?._totals) {
+      telemetry._totals.costUsd += outcome.estimatedCostUsd ?? 0
+    }
     return Buffer.from(arrayBuf)
   }
 }
 
 export async function synthesizeSpeech(
   text: string,
-  options: { voice?: string } = {}
+  options: { voice?: string; telemetry?: TelemetryContext } = {}
 ): Promise<{ audioBuffer: Buffer; contentType: string }> {
   const preparedText = cleanTextForSpeech(text)
 
@@ -243,7 +550,7 @@ export async function synthesizeSpeech(
   }
 
   if (chunks.length === 1) {
-    const audioBuffer = await synthesizeSingleChunk(chunks[0], apiKey, voice)
+    const audioBuffer = await synthesizeSingleChunk(chunks[0], apiKey, voice, options.telemetry, 0)
     return {
       audioBuffer,
       contentType: 'audio/mpeg',
@@ -251,7 +558,7 @@ export async function synthesizeSpeech(
   }
 
   const audioBuffers = await Promise.all(
-    chunks.map((chunk) => synthesizeSingleChunk(chunk, apiKey, voice))
+    chunks.map((chunk, idx) => synthesizeSingleChunk(chunk, apiKey, voice, options.telemetry, idx))
   )
 
   const combinedAudio = Buffer.concat(audioBuffers)

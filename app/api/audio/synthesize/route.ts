@@ -1,5 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
+import { isSameOrigin } from '@/lib/validation/origin'
+import { getServerUserEntitlements } from '@/lib/subscription/plan-server'
+import { reconcileUserAiQuota, reserveUserAiQuota } from '@/lib/ai/telemetry/quota'
+import { createTelemetryRequestId } from '@/lib/ai/telemetry/recorder'
 import {
   synthesizeSpeech,
   sanitizeDeepgramError,
@@ -19,6 +23,10 @@ const synthesizeSchema = z.object({
 })
 
 export async function POST(request: NextRequest) {
+  if (!isSameOrigin(request)) {
+    return NextResponse.json({ error: 'Invalid origin' }, { status: 403 })
+  }
+
   try {
     const supabase = await createClient()
     const {
@@ -28,6 +36,17 @@ export async function POST(request: NextRequest) {
 
     if (authError || !user) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
+    }
+
+    const entitlements = await getServerUserEntitlements(user.id, user.user_metadata, false)
+    if (!entitlements.hasAiFeatures) {
+      return NextResponse.json(
+        {
+          error: 'Voice synthesis is available on Pro and Elite plans.',
+          code: 'PLAN_UPGRADE_REQUIRED',
+        },
+        { status: 403 }
+      )
     }
 
     let body: unknown
@@ -44,8 +63,62 @@ export async function POST(request: NextRequest) {
     }
 
     const { text, voice } = parseResult.data
+    const byokApiKey =
+      typeof user.app_metadata?.byok_gemini_key === 'string' && user.app_metadata.byok_gemini_key.trim()
+        ? user.app_metadata.byok_gemini_key.trim()
+        : undefined
+    const isStrictFreeByok = !entitlements.isPaidPlan && Boolean(byokApiKey)
 
-    const { audioBuffer, contentType } = await synthesizeSpeech(text, { voice })
+    const requestId = createTelemetryRequestId()
+    const reservation = await reserveUserAiQuota({
+      userId: user.id,
+      requestId,
+      feature: 'audio_tts',
+      tier: entitlements.tier,
+      estimatedTokens: 0,
+      skipHardLimits: isStrictFreeByok,
+    })
+
+    if (!reservation.allowed) {
+      return NextResponse.json(
+        {
+          error: reservation.statusMessage || 'AI usage allowance exceeded.',
+          code: reservation.reasonCode || 'AI_LIMIT_EXCEEDED',
+        },
+        { status: 429 }
+      )
+    }
+
+    const telemetryTotals = { tokens: 0, costUsd: 0 }
+    let succeeded = false
+    let synthResult
+    try {
+      synthResult = await synthesizeSpeech(text, {
+        voice,
+        telemetry: {
+          requestId,
+          userId: user.id,
+          feature: 'audio_tts',
+          triggerSource: 'audio_synthesize_route',
+          billingTier: entitlements.tier,
+          isByok: false,
+          _totals: telemetryTotals,
+        },
+      })
+      succeeded = true
+    } finally {
+      await reconcileUserAiQuota({
+        reservationId: reservation.reservationId,
+        userId: user.id,
+        actualTokens: 0,
+        actualCostUsd: telemetryTotals.costUsd,
+        countRequest: succeeded,
+        syncAskCounter: false,
+        tier: entitlements.tier,
+      })
+    }
+
+    const { audioBuffer, contentType } = synthResult
 
     return new Response(new Uint8Array(audioBuffer), {
       status: 200,

@@ -1,5 +1,15 @@
 import { GoogleGenAI, Type } from '@google/genai'
 import type { NormalizedMetadataItem } from './schema'
+import type { TelemetryContext } from './providers/types.ts'
+import {
+  createTelemetryRequestId,
+  recordAiAttempt,
+  startAiAttempt,
+} from './telemetry/recorder.ts'
+import {
+  classifyProviderError,
+  extractGeminiUsageMetadata,
+} from './telemetry/usage-extractors.ts'
 
 export interface DocumentMetadataResult {
   doc_category: string
@@ -147,18 +157,183 @@ export function inferHeuristicMetadata(
   }
 }
 
+interface StructuredGeminiCallParams {
+  geminiClient: GoogleGenAI
+  candidateModels: string[]
+  contents: Array<Record<string, unknown>>
+  systemInstruction: string
+  responseSchema: Record<string, unknown>
+  perModelTimeoutMs: number
+  totalBudgetMs?: number
+  feature: string
+  telemetry?: TelemetryContext
+}
+
+async function generateStructuredJsonWithTelemetry<T>({
+  geminiClient,
+  candidateModels,
+  contents,
+  systemInstruction,
+  responseSchema,
+  perModelTimeoutMs,
+  totalBudgetMs,
+  feature,
+  telemetry,
+}: StructuredGeminiCallParams): Promise<T | null> {
+  const startedAt = Date.now()
+  const requestedModel = candidateModels[0] || 'gemini-flash-lite-latest'
+  const requestId = createTelemetryRequestId(telemetry?.requestId)
+
+  for (let modelIdx = 0; modelIdx < candidateModels.length; modelIdx++) {
+    const model = candidateModels[modelIdx]
+    if (totalBudgetMs && Date.now() - startedAt >= totalBudgetMs) {
+      break
+    }
+
+    const attemptNumber = (telemetry?.attemptOffset ?? 0) + modelIdx + 1
+    const isFallback = modelIdx > 0
+    const attemptStart = Date.now()
+    let timeoutHandle: NodeJS.Timeout | null = null
+
+    await startAiAttempt({
+      requestId,
+      attemptNumber,
+      userId: telemetry?.userId,
+      documentId: telemetry?.documentId,
+      billingTier: telemetry?.billingTier,
+      provider: 'gemini',
+      requestedModel,
+      actualModel: model,
+      feature: telemetry?.feature || feature,
+      operationType: 'generate_content_structured',
+      triggerSource: telemetry?.triggerSource || 'ingestion',
+      isFallback,
+      isByok: Boolean(telemetry?.isByok),
+    })
+
+    try {
+      const genPromise = geminiClient.models.generateContent({
+        model,
+        contents,
+        config: {
+          systemInstruction,
+          responseMimeType: 'application/json',
+          responseSchema,
+          temperature: 0.1,
+        },
+      })
+
+      const remaining = totalBudgetMs
+        ? Math.max(1_500, totalBudgetMs - (Date.now() - startedAt))
+        : perModelTimeoutMs
+      const effectiveTimeoutMs = Math.min(perModelTimeoutMs, remaining)
+
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timeoutHandle = setTimeout(
+          () => reject(new Error(`${feature} timeout (${effectiveTimeoutMs}ms) on ${model}`)),
+          effectiveTimeoutMs
+        )
+      })
+
+      const response = await Promise.race([genPromise, timeoutPromise])
+      const durationMs = Date.now() - attemptStart
+      const usage = extractGeminiUsageMetadata(response, { operationType: 'generate' })
+      const rawJson = response?.text?.trim()
+
+      if (rawJson) {
+        const parsed = JSON.parse(rawJson) as T
+        await recordAiAttempt({
+          requestId,
+          attemptNumber,
+          userId: telemetry?.userId,
+          documentId: telemetry?.documentId,
+          billingTier: telemetry?.billingTier,
+          provider: 'gemini',
+          requestedModel,
+          actualModel: model,
+          feature: telemetry?.feature || feature,
+          operationType: 'generate_content_structured',
+          triggerSource: telemetry?.triggerSource || 'ingestion',
+          isFallback,
+          isByok: Boolean(telemetry?.isByok),
+          requestStatus: 'completed',
+          usage,
+          durationMs,
+        })
+        return parsed
+      }
+
+      await recordAiAttempt({
+        requestId,
+        attemptNumber,
+        userId: telemetry?.userId,
+        documentId: telemetry?.documentId,
+        billingTier: telemetry?.billingTier,
+        provider: 'gemini',
+        requestedModel,
+        actualModel: model,
+        feature: telemetry?.feature || feature,
+        operationType: 'generate_content_structured',
+        triggerSource: telemetry?.triggerSource || 'ingestion',
+        isFallback,
+        isByok: Boolean(telemetry?.isByok),
+        requestStatus: 'failed',
+        usage,
+        durationMs,
+        errorCode: 'EMPTY_JSON_RESPONSE',
+        errorSummary: `Gemini model ${model} returned empty JSON output.`,
+      })
+    } catch (err: unknown) {
+      const durationMs = Date.now() - attemptStart
+      const classified = classifyProviderError(err)
+
+      await recordAiAttempt({
+        requestId,
+        attemptNumber,
+        userId: telemetry?.userId,
+        documentId: telemetry?.documentId,
+        billingTier: telemetry?.billingTier,
+        provider: 'gemini',
+        requestedModel,
+        actualModel: model,
+        feature: telemetry?.feature || feature,
+        operationType: 'generate_content_structured',
+        triggerSource: telemetry?.triggerSource || 'ingestion',
+        isFallback,
+        isByok: Boolean(telemetry?.isByok),
+        requestStatus: 'failed',
+        usage: null,
+        durationMs,
+        httpStatus: classified.httpStatus,
+        errorCode: classified.errorCode,
+        errorSummary: classified.errorSummary,
+      })
+
+      console.warn(
+        `[MetadataSynthesizer] Model ${model} (${feature}) failed (${classified.errorSummary}), trying fallback...`
+      )
+    } finally {
+      if (timeoutHandle) clearTimeout(timeoutHandle)
+    }
+  }
+
+  return null
+}
+
 export async function synthesizeDocumentMetadataWithGemini({
   geminiClient,
   introText,
   filename,
   candidateModels,
   formatLabel,
+  telemetry,
 }: {
   geminiClient: GoogleGenAI
   introText: string
   filename: string
   candidateModels: string[]
   formatLabel?: string
+  telemetry?: TelemetryContext
 }): Promise<DocumentMetadataResult> {
   if (!introText || introText.trim().length < 20) {
     return inferHeuristicMetadata(filename, '', formatLabel)
@@ -174,56 +349,27 @@ export async function synthesizeDocumentMetadataWithGemini({
 Sample Content:
 ${introText.slice(0, 6000)}`
 
-  const synthStartedAt = Date.now()
-  const TOTAL_SYNTH_BUDGET_MS = 9_000
+  const parsed = await generateStructuredJsonWithTelemetry<Partial<DocumentMetadataResult>>({
+    geminiClient,
+    candidateModels,
+    contents: [{ text: prompt }],
+    systemInstruction:
+      'You are an authoritative document intelligence classifier. Output strictly valid JSON matching the requested schema.',
+    responseSchema: UNIVERSAL_AI_RESPONSE_SCHEMA,
+    perModelTimeoutMs: 5_000,
+    totalBudgetMs: 9_000,
+    feature: 'document_metadata_synthesis',
+    telemetry,
+  })
 
-  for (const model of candidateModels) {
-    if (Date.now() - synthStartedAt >= TOTAL_SYNTH_BUDGET_MS) {
-      break
-    }
-    try {
-      const genPromise = geminiClient.models.generateContent({
-        model,
-        contents: [prompt],
-        config: {
-          systemInstruction:
-            'You are an authoritative document intelligence classifier. Output strictly valid JSON matching the requested schema.',
-          responseMimeType: 'application/json',
-          responseSchema: UNIVERSAL_AI_RESPONSE_SCHEMA,
-          temperature: 0.1,
-        },
-      })
-
-      let timeoutHandle: NodeJS.Timeout | null = null
-      const remainingBudget = Math.max(1_500, TOTAL_SYNTH_BUDGET_MS - (Date.now() - synthStartedAt))
-      const modelTimeoutMs = Math.min(5_000, remainingBudget)
-      const timeoutPromise = new Promise<never>((_, reject) => {
-        timeoutHandle = setTimeout(() => reject(new Error(`Metadata synthesis timeout (${modelTimeoutMs}ms) on ${model}`)), modelTimeoutMs)
-      })
-
-      let response: { text?: string }
-      try {
-        response = await Promise.race([genPromise, timeoutPromise])
-      } finally {
-        if (timeoutHandle) clearTimeout(timeoutHandle)
-      }
-
-      const rawJson = response.text?.trim()
-      if (rawJson) {
-        const parsed = JSON.parse(rawJson)
-        return {
-          doc_category: parsed.doc_category || 'Other',
-          tags: Array.isArray(parsed.tags) ? parsed.tags.slice(0, 15) : [],
-          metadata: Array.isArray(parsed.metadata) ? parsed.metadata.slice(0, 25) : [],
-          is_scanned: false,
-          smart_title: parsed.smart_title || filename.replace(/\.[a-zA-Z0-9]+$/i, ''),
-          summary: parsed.summary || `Analysis completed for ${filename}.`,
-        }
-      }
-    } catch (err: unknown) {
-      console.warn(
-        `[MetadataSynthesizer] Model ${model} metadata synthesis failed (${err instanceof Error ? err.message : String(err)}), trying fallback...`
-      )
+  if (parsed) {
+    return {
+      doc_category: parsed.doc_category || 'Other',
+      tags: Array.isArray(parsed.tags) ? parsed.tags.slice(0, 15) : [],
+      metadata: Array.isArray(parsed.metadata) ? parsed.metadata.slice(0, 25) : [],
+      is_scanned: false,
+      smart_title: parsed.smart_title || filename.replace(/\.[a-zA-Z0-9]+$/i, ''),
+      summary: parsed.summary || `Analysis completed for ${filename}.`,
     }
   }
 
@@ -237,12 +383,14 @@ export async function analyzeImageWithGemini({
   mimeType,
   filename,
   candidateModels,
+  telemetry,
 }: {
   geminiClient: GoogleGenAI
   imageBuffer: Buffer
   mimeType: string
   filename: string
   candidateModels: string[]
+  telemetry?: TelemetryContext
 }): Promise<DocumentMetadataResult> {
   const base64Data = imageBuffer.toString('base64')
 
@@ -254,57 +402,35 @@ export async function analyzeImageWithGemini({
 5. tags: 4 to 10 relevant topical and visual tags.
 6. metadata: Key-value attributes detected in the image.`
 
-  for (const model of candidateModels) {
-    try {
-      const genPromise = geminiClient.models.generateContent({
-        model,
-        contents: [
-          {
-            inlineData: {
-              mimeType,
-              data: base64Data,
-            },
-          },
-          { text: prompt },
-        ],
-        config: {
-          systemInstruction:
-            'You are an authoritative vision and document OCR intelligence model. Output strictly valid JSON matching the schema.',
-          responseMimeType: 'application/json',
-          responseSchema: IMAGE_AI_RESPONSE_SCHEMA,
-          temperature: 0.1,
+  const parsed = await generateStructuredJsonWithTelemetry<Partial<DocumentMetadataResult>>({
+    geminiClient,
+    candidateModels,
+    contents: [
+      {
+        inlineData: {
+          mimeType,
+          data: base64Data,
         },
-      })
+      },
+      { text: prompt },
+    ],
+    systemInstruction:
+      'You are an authoritative vision and document OCR intelligence model. Output strictly valid JSON matching the schema.',
+    responseSchema: IMAGE_AI_RESPONSE_SCHEMA,
+    perModelTimeoutMs: 18_000,
+    feature: 'image_ocr_analysis',
+    telemetry,
+  })
 
-      let timeoutHandle: NodeJS.Timeout | null = null
-      const timeoutPromise = new Promise<never>((_, reject) => {
-        timeoutHandle = setTimeout(() => reject(new Error(`Image analysis timeout (18s) on ${model}`)), 18_000)
-      })
-
-      let response: { text?: string }
-      try {
-        response = await Promise.race([genPromise, timeoutPromise])
-      } finally {
-        if (timeoutHandle) clearTimeout(timeoutHandle)
-      }
-
-      const rawJson = response.text?.trim()
-      if (rawJson) {
-        const parsed = JSON.parse(rawJson)
-        return {
-          doc_category: parsed.doc_category || 'Image',
-          tags: Array.isArray(parsed.tags) ? parsed.tags.slice(0, 15) : ['Image'],
-          metadata: Array.isArray(parsed.metadata) ? parsed.metadata.slice(0, 25) : [],
-          is_scanned: false,
-          smart_title: parsed.smart_title || filename.replace(/\.[a-zA-Z0-9]+$/i, ''),
-          summary: parsed.summary || `Image analysis for ${filename}.`,
-          extracted_text: parsed.extracted_text || `Image: ${filename}`,
-        }
-      }
-    } catch (err: unknown) {
-      console.warn(
-        `[ImageAI] Model ${model} image analysis failed (${err instanceof Error ? err.message : String(err)}), trying fallback...`
-      )
+  if (parsed) {
+    return {
+      doc_category: parsed.doc_category || 'Image',
+      tags: Array.isArray(parsed.tags) ? parsed.tags.slice(0, 15) : ['Image'],
+      metadata: Array.isArray(parsed.metadata) ? parsed.metadata.slice(0, 25) : [],
+      is_scanned: false,
+      smart_title: parsed.smart_title || filename.replace(/\.[a-zA-Z0-9]+$/i, ''),
+      summary: parsed.summary || `Image analysis for ${filename}.`,
+      extracted_text: parsed.extracted_text || `Image: ${filename}`,
     }
   }
 

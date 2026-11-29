@@ -8,6 +8,8 @@ import { detectFileFormat, isDangerousFile, validateMagicBytes } from '@/lib/fil
 import { isSameOrigin } from '@/lib/validation/origin'
 import { verifyVaultAccess } from '@/lib/auth/vault-mfa'
 import { getServerUserEntitlements } from '@/lib/subscription/plan-server'
+import { broadcastJobStatusChange } from '@/lib/ai/telemetry/recorder'
+import { reserveUserAiQuota, reconcileUserAiQuota } from '@/lib/ai/telemetry/quota'
 import { formatBytes } from '@/lib/subscription/plans'
 import { PDFDocument } from 'pdf-lib'
 import { createClient as createSupabaseAdminClient } from '@supabase/supabase-js'
@@ -359,9 +361,44 @@ export async function POST(request: Request) {
     typeof user.app_metadata?.byok_gemini_key === 'string' && user.app_metadata.byok_gemini_key.trim()
       ? user.app_metadata.byok_gemini_key.trim()
       : undefined
+  const isStrictFreeByok = !entitlements.isPaidPlan && Boolean(byokApiKey)
+
+  await broadcastJobStatusChange({
+    documentId,
+    userId: user.id,
+    feature: 'document_upload',
+    status: 'document_uploaded',
+    detail: `tier=${entitlements.tier}`,
+  })
 
   const skipImmediate = body.skipImmediateProcessing
   if (!skipImmediate) {
+    const reservation = await reserveUserAiQuota({
+      userId: user.id,
+      feature: 'document_extraction',
+      tier: entitlements.tier,
+      estimatedTokens: 0,
+      skipHardLimits: isStrictFreeByok,
+    })
+
+    if (!reservation.allowed) {
+      return NextResponse.json({
+        success: true,
+        documentId,
+        plan: entitlements.tier,
+        aiProcessingDeferred: true,
+        reason: reservation.statusMessage,
+        code: reservation.reasonCode,
+      })
+    }
+
+    await reconcileUserAiQuota({
+      reservationId: reservation.reservationId,
+      userId: user.id,
+      countRequest: false,
+      tier: entitlements.tier,
+    })
+
     after(async () => {
       await processUniversalFile(documentId, undefined, byokApiKey)
     })

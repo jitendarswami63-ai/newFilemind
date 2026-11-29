@@ -49,6 +49,19 @@ import {
 import {
   synthesizeDocumentMetadataWithGemini,
 } from './metadata-synthesizer'
+import {
+  broadcastJobStatusChange,
+  createTelemetryRequestId,
+  recordAiAttempt,
+  startAiAttempt,
+} from './telemetry/recorder'
+import {
+  classifyProviderError,
+  extractGeminiUsageMetadata,
+} from './telemetry/usage-extractors'
+import { reconcileUserAiQuota } from './telemetry/quota'
+import { getServerUserTier } from '@/lib/subscription/plan-server'
+import type { BillingTier, TelemetryContext } from './providers/types'
 
 export {
   MAX_DOCUMENT_PAGES,
@@ -141,6 +154,8 @@ interface ExtractGeminiOptions {
   activeAttempt: number
   promptText?: string
   expectedPageCount?: number
+  telemetry?: TelemetryContext
+  isBisectionFallback?: boolean
 }
 
 async function extractStructuredDataWithGemini({
@@ -151,6 +166,8 @@ async function extractStructuredDataWithGemini({
   activeAttempt,
   promptText = 'Analyze this uploaded PDF document thoroughly and extract the category, tags, key metadata, and page-by-page text matching the specified schema.',
   expectedPageCount,
+  telemetry,
+  isBisectionFallback = false,
 }: ExtractGeminiOptions): Promise<DocumentAiOutput> {
   let uploadedFileName: string | null = null
 
@@ -199,12 +216,39 @@ async function extractStructuredDataWithGemini({
     console.log(`[DocumentAI] docId=${documentId} stage=poll attempt=${activeAttempt} status=active`)
 
     const candidateModels = getOrderedGeminiCandidateModels()
+    const requestedModel = candidateModels[0] || 'gemini-flash-lite-latest'
+    const segmentRequestId = createTelemetryRequestId()
+    const segmentFeature = isBisectionFallback ? 'pdf_ocr_bisection' : 'pdf_ocr_extraction'
+    const triggerSource = telemetry?.triggerSource || 'pdf_processor'
+    let ocrAttemptCount = 0
 
     let response: { text?: string } | null = null
     let lastGenError: unknown = null
 
-    for (const modelName of candidateModels) {
+    for (let modelIdx = 0; modelIdx < candidateModels.length; modelIdx++) {
+      const modelName = candidateModels[modelIdx]
       for (let attempt = 0; attempt < 2; attempt++) {
+        ocrAttemptCount += 1
+        const attemptNumber = ocrAttemptCount
+        const isFallback = Boolean(isBisectionFallback || modelIdx > 0)
+        const genStartedAt = Date.now()
+
+        await startAiAttempt({
+          requestId: segmentRequestId,
+          attemptNumber,
+          userId: telemetry?.userId,
+          documentId,
+          billingTier: telemetry?.billingTier,
+          provider: 'gemini',
+          requestedModel,
+          actualModel: modelName,
+          feature: segmentFeature,
+          operationType: 'generate_content_file',
+          triggerSource,
+          isFallback,
+          isByok: Boolean(telemetry?.isByok),
+        })
+
         try {
           console.log(
             `[DocumentAI] docId=${documentId} stage=generate attempt=${activeAttempt} model=${modelName} retry=${attempt + 1} status=started`
@@ -240,14 +284,84 @@ async function extractStructuredDataWithGemini({
             if (timer) clearTimeout(timer)
           }
 
+          const durationMs = Date.now() - genStartedAt
+          const usage = extractGeminiUsageMetadata(response, { operationType: 'generate' })
+
           if (response && response.text) {
+            const outcome = await recordAiAttempt({
+              requestId: segmentRequestId,
+              attemptNumber,
+              userId: telemetry?.userId,
+              documentId,
+              billingTier: telemetry?.billingTier,
+              provider: 'gemini',
+              requestedModel,
+              actualModel: modelName,
+              feature: segmentFeature,
+              operationType: 'generate_content_file',
+              triggerSource,
+              isFallback,
+              isByok: Boolean(telemetry?.isByok),
+              requestStatus: 'completed',
+              usage,
+              durationMs,
+            })
+            if (telemetry?._totals) {
+              telemetry._totals.tokens += outcome.totalTokens
+              telemetry._totals.costUsd += outcome.estimatedCostUsd ?? 0
+            }
             console.log(
               `[DocumentAI] docId=${documentId} stage=generate attempt=${activeAttempt} model=${modelName} status=completed`
             )
             break
           }
+
+          await recordAiAttempt({
+            requestId: segmentRequestId,
+            attemptNumber,
+            userId: telemetry?.userId,
+            documentId,
+            billingTier: telemetry?.billingTier,
+            provider: 'gemini',
+            requestedModel,
+            actualModel: modelName,
+            feature: segmentFeature,
+            operationType: 'generate_content_file',
+            triggerSource,
+            isFallback,
+            isByok: Boolean(telemetry?.isByok),
+            requestStatus: 'failed',
+            usage,
+            durationMs,
+            errorCode: 'EMPTY_OCR_RESPONSE',
+            errorSummary: `Gemini model ${modelName} returned empty PDF OCR text.`,
+          })
         } catch (genErr: unknown) {
           lastGenError = genErr
+          const durationMs = Date.now() - genStartedAt
+          const classified = classifyProviderError(genErr)
+          await recordAiAttempt({
+            requestId: segmentRequestId,
+            attemptNumber,
+            userId: telemetry?.userId,
+            documentId,
+            billingTier: telemetry?.billingTier,
+            provider: 'gemini',
+            requestedModel,
+            actualModel: modelName,
+            feature: segmentFeature,
+            operationType: 'generate_content_file',
+            triggerSource,
+            isFallback,
+            isByok: Boolean(telemetry?.isByok),
+            requestStatus: 'failed',
+            usage: null,
+            durationMs,
+            httpStatus: classified.httpStatus,
+            errorCode: classified.errorCode,
+            errorSummary: classified.errorSummary,
+          })
+
           const errStr = String(genErr instanceof Error ? genErr.message : genErr)
           const isTransient =
             errStr.includes('503') ||
@@ -365,6 +479,7 @@ interface ProcessSegmentOptions {
   docFilename?: string
   depth?: number
   isFirstSegment?: boolean
+  telemetry?: TelemetryContext
 }
 
 async function processSegmentWithAdaptiveBisection({
@@ -376,6 +491,7 @@ async function processSegmentWithAdaptiveBisection({
   docFilename,
   depth = 0,
   isFirstSegment = false,
+  telemetry,
 }: ProcessSegmentOptions): Promise<{
   pages: Array<{ page_number: number; text: string }>
   metadata?: {
@@ -401,6 +517,8 @@ async function processSegmentWithAdaptiveBisection({
       activeAttempt,
       promptText: segPrompt,
       expectedPageCount: segment.pageCount,
+      telemetry,
+      isBisectionFallback: depth > 0,
     })
 
     const remappedPages = remapSegmentPagesToOriginal(
@@ -447,6 +565,7 @@ async function processSegmentWithAdaptiveBisection({
           docFilename,
           depth: depth + 1,
           isFirstSegment: isFirstSegment && sub1.pageStart === 1,
+          telemetry,
         })
 
         await new Promise((r) => setTimeout(r, 1000))
@@ -460,6 +579,7 @@ async function processSegmentWithAdaptiveBisection({
           docFilename,
           depth: depth + 1,
           isFirstSegment: false,
+          telemetry,
         })
 
         const combinedPages = [...res1.pages, ...res2.pages].sort((a, b) => a.page_number - b.page_number)
@@ -525,6 +645,20 @@ export async function processDocument(
   })
 
   const runStartedAt = Date.now()
+  let ownerTier: BillingTier = 'free'
+  try {
+    ownerTier = await getServerUserTier({ id: authoritativeUserId })
+  } catch {}
+  const telemetryTotals = { tokens: 0, costUsd: 0 }
+  let pdfTelemetry: TelemetryContext | undefined
+
+  await broadcastJobStatusChange({
+    documentId,
+    userId: authoritativeUserId,
+    feature: 'pdf_extraction',
+    status: 'extraction_started',
+    detail: `attempt=${activeAttempt}`,
+  })
 
   try {
     const runProcessing = async (): Promise<boolean> => {
@@ -641,6 +775,15 @@ export async function processDocument(
 
     const geminiClient = new GoogleGenAI({ apiKey })
 
+    pdfTelemetry = {
+      userId: authoritativeUserId,
+      documentId,
+      billingTier: ownerTier,
+      isByok: Boolean(effectiveApiKey),
+      triggerSource: 'pdf_processor',
+      _totals: telemetryTotals,
+    }
+
     const segmentPlan = computeSegmentPlan(validatedPageCount, canonicalBuffer.length)
 
     const alreadyCompletedPages = await getCompletedPageNumbers(documentId)
@@ -707,6 +850,11 @@ export async function processDocument(
           introText,
           filename: doc.filename,
           candidateModels,
+          telemetry: {
+            ...pdfTelemetry,
+            feature: 'pdf_metadata_synthesis',
+            triggerSource: 'pdf_processor',
+          },
         })
 
         docCategory = metaResult.doc_category
@@ -780,6 +928,7 @@ export async function processDocument(
         docFilename: doc.filename,
         depth: 0,
         isFirstSegment: segment.segmentIndex === 1,
+        telemetry: pdfTelemetry,
       })
 
       await saveSegmentPagesCheckpoint({
@@ -864,6 +1013,14 @@ export async function processDocument(
 
     console.log(`[DocumentAI] docId=${documentId} stage=finalize attempt=${activeAttempt} status=completed`)
 
+    await broadcastJobStatusChange({
+      documentId,
+      userId: authoritativeUserId,
+      feature: 'pdf_extraction',
+      status: 'extraction_completed',
+      detail: `${validatedPageCount} pages extracted`,
+    })
+
     // Clear the extraction timeout before embedding so long vector indexing never rolls back finalized completion
     if (timeoutTimer) {
       clearTimeout(timeoutTimer)
@@ -877,6 +1034,8 @@ export async function processDocument(
       try {
         await indexDocument(documentId, effectiveApiKey || undefined, {
           maxWallTimeMs: remainingIndexingBudgetMs,
+          triggerSource: 'pdf_processor',
+          feature: 'semantic_indexing_embedding',
         })
       } catch (idxErr) {
         console.error(`[DocumentIndex] Indexing failed for doc ${documentId}:`, idxErr)
@@ -942,10 +1101,28 @@ export async function processDocument(
     const failedCommitted = await markFailed(documentId, authoritativeUserId, token, categorizedError)
     if (!failedCommitted) {
       console.warn(`[DocumentAI] docId=${documentId} stage=fail attempt=${activeAttempt} status=stale_aborted`)
+    } else {
+      await broadcastJobStatusChange({
+        documentId,
+        userId: authoritativeUserId,
+        feature: 'pdf_extraction',
+        status: 'extraction_failed',
+        detail: categorizedError.slice(0, 180),
+      })
     }
 
     return false
   } finally {
     if (timeoutTimer) clearTimeout(timeoutTimer)
+    if (telemetryTotals.tokens > 0 || telemetryTotals.costUsd > 0) {
+      await reconcileUserAiQuota({
+        userId: authoritativeUserId,
+        actualTokens: telemetryTotals.tokens,
+        actualCostUsd: telemetryTotals.costUsd,
+        countRequest: true,
+        syncAskCounter: false,
+        tier: ownerTier,
+      })
+    }
   }
 }

@@ -247,11 +247,50 @@ export async function getServerUserEntitlements(
   }
 
   const liveConfigs = await getLivePlanConfigs().catch(() => null)
-  return calculateUserEntitlements(
+  const entitlements = calculateUserEntitlements(
     { id: userId, app_metadata: effectiveAppMeta },
     totalUsedBytes,
     liveConfigs?.plans || PLAN_CONFIGS
   )
+
+  try {
+    const admin = getSubscriptionAdminClient()
+    const monthlyKey = new Date().toISOString().slice(0, 7)
+    const [{ data: userOverride }, { data: monCounter }] = await Promise.all([
+      admin
+        .from('ai_user_limits')
+        .select('monthly_request_limit')
+        .eq('user_id', userId)
+        .maybeSingle(),
+      admin
+        .from('ai_usage_period_counters')
+        .select('confirmed_requests')
+        .eq('user_id', userId)
+        .eq('period_type', 'monthly')
+        .eq('period_key', monthlyKey)
+        .maybeSingle(),
+    ])
+
+    const effectiveAllowance =
+      userOverride?.monthly_request_limit != null
+        ? Number(userOverride.monthly_request_limit)
+        : entitlements.monthlyAiAllowance
+    const effectiveUsed =
+      monCounter?.confirmed_requests != null
+        ? Math.max(entitlements.usedAiCount, Number(monCounter.confirmed_requests))
+        : entitlements.usedAiCount
+
+    if (effectiveAllowance !== entitlements.monthlyAiAllowance || effectiveUsed !== entitlements.usedAiCount) {
+      return {
+        ...entitlements,
+        monthlyAiAllowance: effectiveAllowance,
+        usedAiCount: effectiveUsed,
+        remainingAiCount: Math.max(0, effectiveAllowance - effectiveUsed),
+      }
+    }
+  } catch {}
+
+  return entitlements
 }
 
 export async function getAuthoritativeBillingContext(userId: string): Promise<{
@@ -638,16 +677,30 @@ export async function incrementUserAiUsage(userId: string): Promise<{ allowed: b
     }
 
     const nextCount = currentUsage + 1
+    const nowIso = new Date().toISOString()
     await admin.auth.admin.updateUserById(userId, {
       app_metadata: {
         ...appMeta,
         ai_usage: {
           month: currentMonthKey,
           count: nextCount,
-          last_used_at: new Date().toISOString(),
+          last_used_at: nowIso,
         },
       },
     })
+
+    try {
+      await admin.from('user_subscriptions').upsert(
+        {
+          user_id: userId,
+          tier,
+          ai_usage_month: currentMonthKey,
+          ai_usage_count: nextCount,
+          updated_at: nowIso,
+        },
+        { onConflict: 'user_id' }
+      )
+    } catch {}
 
     return { allowed: true, remaining: plan.monthlyAiAllowance - nextCount }
   } catch (err) {

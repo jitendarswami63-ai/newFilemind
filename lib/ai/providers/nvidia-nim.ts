@@ -1,4 +1,13 @@
 import 'server-only'
+import {
+  createTelemetryRequestId,
+  recordAiAttempt,
+  startAiAttempt,
+} from '../telemetry/recorder.ts'
+import {
+  classifyProviderError,
+  extractNvidiaUsageMetadata,
+} from '../telemetry/usage-extractors.ts'
 import type {
   ProviderGenerateOptions,
   ProviderGenerateResult,
@@ -79,13 +88,46 @@ export async function generateWithNvidiaNim(
     content: options.prompt,
   })
 
+  const requestId = createTelemetryRequestId(options.telemetry?.requestId)
+  const counter =
+    options.telemetry?._attemptCounter || {
+      current: options.telemetry?.attemptOffset ?? 0,
+    }
+  const feature = options.telemetry?.feature || 'ask_ai'
+  const triggerSource = options.telemetry?.triggerSource || feature
+  const isByok = Boolean(options.telemetry?.isByok)
+
   let lastError: unknown = null
 
-  for (const model of modelsToTry) {
+  for (let modelIndex = 0; modelIndex < modelsToTry.length; modelIndex++) {
+    const model = modelsToTry[modelIndex]
     let allowThinkingKwargs = shouldDisableThinking(model)
 
     for (let attempt = 0; attempt < 2; attempt++) {
       const startTime = Date.now()
+      counter.current += 1
+      const attemptNumber = counter.current
+      const isFallback = Boolean(
+        options.telemetry?.isCrossProviderFallback || modelIndex > 0
+      )
+      let attemptRecorded = false
+
+      await startAiAttempt({
+        requestId,
+        attemptNumber,
+        userId: options.telemetry?.userId,
+        documentId: options.telemetry?.documentId,
+        billingTier: options.telemetry?.billingTier,
+        provider: 'nvidia',
+        requestedModel: primaryModel,
+        actualModel: model,
+        feature,
+        operationType: 'chat_completion',
+        triggerSource,
+        isFallback,
+        isByok,
+      })
+
       try {
         const requestBody: Record<string, unknown> = {
           model,
@@ -115,6 +157,30 @@ export async function generateWithNvidiaNim(
         if (!response.ok) {
           const errorText = await response.text().catch(() => '')
           const status = response.status
+          const classified = classifyProviderError({ status, message: errorText })
+
+          attemptRecorded = true
+          await recordAiAttempt({
+            requestId,
+            attemptNumber,
+            userId: options.telemetry?.userId,
+            documentId: options.telemetry?.documentId,
+            billingTier: options.telemetry?.billingTier,
+            provider: 'nvidia',
+            requestedModel: primaryModel,
+            actualModel: model,
+            feature,
+            operationType: 'chat_completion',
+            triggerSource,
+            isFallback,
+            isByok,
+            requestStatus: 'failed',
+            usage: null,
+            durationMs: latencyMs,
+            httpStatus: status,
+            errorCode: classified.errorCode,
+            errorSummary: classified.errorSummary,
+          })
 
           if (status === 401 || status === 403) {
             throw new Error(`NVIDIA NIM returned HTTP ${status}: ${errorText.slice(0, 200)}`)
@@ -148,6 +214,7 @@ export async function generateWithNvidiaNim(
         }
 
         const data = await response.json()
+        const usage = extractNvidiaUsageMetadata(data, { operationType: 'generate' })
         const choice = data.choices?.[0]
         let text = choice?.message?.content
 
@@ -156,6 +223,27 @@ export async function generateWithNvidiaNim(
           lastError = new Error(
             `NVIDIA NIM model ${model} returned empty content (finish_reason=${choice?.finish_reason || 'unknown'}).`
           )
+          attemptRecorded = true
+          await recordAiAttempt({
+            requestId,
+            attemptNumber,
+            userId: options.telemetry?.userId,
+            documentId: options.telemetry?.documentId,
+            billingTier: options.telemetry?.billingTier,
+            provider: 'nvidia',
+            requestedModel: primaryModel,
+            actualModel: model,
+            feature,
+            operationType: 'chat_completion',
+            triggerSource,
+            isFallback,
+            isByok,
+            requestStatus: 'failed',
+            usage,
+            durationMs: latencyMs,
+            errorCode: 'EMPTY_COMPLETION',
+            errorSummary: lastError instanceof Error ? lastError.message : 'Empty completion',
+          })
           console.warn(`[NVIDIA NIM] ${lastError instanceof Error ? lastError.message : lastError} Trying next fallback model...`)
           break
         }
@@ -170,7 +258,52 @@ export async function generateWithNvidiaNim(
 
         if (!text) {
           lastError = new Error(`NVIDIA NIM model ${model} produced empty text after stripping thinking blocks.`)
+          attemptRecorded = true
+          await recordAiAttempt({
+            requestId,
+            attemptNumber,
+            userId: options.telemetry?.userId,
+            documentId: options.telemetry?.documentId,
+            billingTier: options.telemetry?.billingTier,
+            provider: 'nvidia',
+            requestedModel: primaryModel,
+            actualModel: model,
+            feature,
+            operationType: 'chat_completion',
+            triggerSource,
+            isFallback,
+            isByok,
+            requestStatus: 'failed',
+            usage,
+            durationMs: latencyMs,
+            errorCode: 'EMPTY_COMPLETION',
+            errorSummary: 'Empty text after stripping thinking blocks',
+          })
           break
+        }
+
+        attemptRecorded = true
+        const outcome = await recordAiAttempt({
+          requestId,
+          attemptNumber,
+          userId: options.telemetry?.userId,
+          documentId: options.telemetry?.documentId,
+          billingTier: options.telemetry?.billingTier,
+          provider: 'nvidia',
+          requestedModel: primaryModel,
+          actualModel: model,
+          feature,
+          operationType: 'chat_completion',
+          triggerSource,
+          isFallback,
+          isByok,
+          requestStatus: 'completed',
+          usage,
+          durationMs: latencyMs,
+        })
+        if (options.telemetry?._totals) {
+          options.telemetry._totals.tokens += outcome.totalTokens
+          options.telemetry._totals.costUsd += outcome.estimatedCostUsd ?? 0
         }
 
         return {
@@ -178,10 +311,40 @@ export async function generateWithNvidiaNim(
           model,
           provider: 'nvidia',
           latencyMs,
+          usage,
+          attemptCount: attemptNumber,
+          isFallback,
         }
       } catch (err: unknown) {
         lastError = err
+        const latencyMs = Date.now() - startTime
         const msg = err instanceof Error ? err.message : String(err)
+
+        if (!attemptRecorded) {
+          const classified = classifyProviderError(err)
+          await recordAiAttempt({
+            requestId,
+            attemptNumber,
+            userId: options.telemetry?.userId,
+            documentId: options.telemetry?.documentId,
+            billingTier: options.telemetry?.billingTier,
+            provider: 'nvidia',
+            requestedModel: primaryModel,
+            actualModel: model,
+            feature,
+            operationType: 'chat_completion',
+            triggerSource,
+            isFallback,
+            isByok,
+            requestStatus: 'failed',
+            usage: null,
+            durationMs: latencyMs,
+            httpStatus: classified.httpStatus,
+            errorCode: classified.errorCode,
+            errorSummary: classified.errorSummary,
+          })
+        }
+
         if (msg.includes('HTTP 401') || msg.includes('HTTP 403')) {
           throw err
         }

@@ -116,6 +116,15 @@ export interface AskAIQuestionOptions {
   model?: string
   apiKey?: string
   strictByok?: boolean
+  telemetry?: {
+    requestId?: string
+    userId?: string | null
+    documentId?: string | null
+    feature?: string
+    triggerSource?: string
+    billingTier?: 'free' | 'pro' | 'elite'
+    isByok?: boolean
+  }
 }
 
 export interface AskAIResult {
@@ -126,6 +135,16 @@ export interface AskAIResult {
   provider?: 'gemini' | 'nvidia'
   model?: string
   latencyMs?: number
+  telemetrySummary?: {
+    requestId?: string
+    totalTokens?: number
+    inputTokens?: number | null
+    outputTokens?: number | null
+    thinkingTokens?: number | null
+    cachedTokens?: number | null
+    embeddingTokens?: number
+    estimatedCostUsd?: number | null
+  }
 }
 
 export interface AskAIRequest {

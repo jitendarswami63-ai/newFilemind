@@ -1,5 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
+import { isSameOrigin } from '@/lib/validation/origin'
+import { getServerUserEntitlements } from '@/lib/subscription/plan-server'
+import { reconcileUserAiQuota, reserveUserAiQuota } from '@/lib/ai/telemetry/quota'
+import { createTelemetryRequestId } from '@/lib/ai/telemetry/recorder'
 import {
   transcribeAudio,
   sanitizeDeepgramError,
@@ -11,6 +15,10 @@ import {
 export const dynamic = 'force-dynamic'
 
 export async function POST(request: NextRequest) {
+  if (!isSameOrigin(request)) {
+    return NextResponse.json({ error: 'Invalid origin' }, { status: 403 })
+  }
+
   try {
     // 1. Authenticate user session
     const supabase = await createClient()
@@ -23,6 +31,33 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
 
+    const entitlements = await getServerUserEntitlements(user.id, user.user_metadata, false)
+    const byokApiKey =
+      typeof user.app_metadata?.byok_gemini_key === 'string' && user.app_metadata.byok_gemini_key.trim()
+        ? user.app_metadata.byok_gemini_key.trim()
+        : undefined
+    const isStrictFreeByok = !entitlements.isPaidPlan && Boolean(byokApiKey)
+
+    const requestId = createTelemetryRequestId()
+    const reservation = await reserveUserAiQuota({
+      userId: user.id,
+      requestId,
+      feature: 'audio_stt',
+      tier: entitlements.tier,
+      estimatedTokens: 0,
+      skipHardLimits: isStrictFreeByok || !entitlements.isPaidPlan,
+    })
+
+    if (!reservation.allowed) {
+      return NextResponse.json(
+        {
+          error: reservation.statusMessage || 'AI usage allowance exceeded.',
+          code: reservation.reasonCode || 'AI_LIMIT_EXCEEDED',
+        },
+        { status: 429 }
+      )
+    }
+
     // 2. Parse multipart form data or request body
     const contentTypeHeader = request.headers.get('content-type') || ''
     let audioBuffer: Buffer
@@ -33,6 +68,12 @@ export async function POST(request: NextRequest) {
       const audioFile = formData.get('file')
 
       if (!audioFile || !(audioFile instanceof Blob)) {
+        await reconcileUserAiQuota({
+          reservationId: reservation.reservationId,
+          userId: user.id,
+          countRequest: false,
+          tier: entitlements.tier,
+        })
         return NextResponse.json(
           { error: 'No audio file provided in request.' },
           { status: 400 }
@@ -59,6 +100,12 @@ export async function POST(request: NextRequest) {
 
     // 3. Validate audio payload size
     if (audioBuffer.length === 0 || audioBuffer.length < MIN_AUDIO_BYTES) {
+      await reconcileUserAiQuota({
+        reservationId: reservation.reservationId,
+        userId: user.id,
+        countRequest: false,
+        tier: entitlements.tier,
+      })
       return NextResponse.json(
         { error: 'Audio recording is empty or corrupt. Please speak into your microphone and try again.' },
         { status: 400 }
@@ -66,6 +113,12 @@ export async function POST(request: NextRequest) {
     }
 
     if (audioBuffer.length > MAX_AUDIO_BYTES) {
+      await reconcileUserAiQuota({
+        reservationId: reservation.reservationId,
+        userId: user.id,
+        countRequest: false,
+        tier: entitlements.tier,
+      })
       return NextResponse.json(
         {
           error: `Audio recording exceeds maximum allowed size of 25MB (size: ${(
@@ -88,7 +141,33 @@ export async function POST(request: NextRequest) {
     }
 
     // 5. Transcribe using Deepgram STT
-    const result = await transcribeAudio(audioBuffer, mimeType)
+    const telemetryTotals = { tokens: 0, costUsd: 0 }
+    let succeeded = false
+    let result
+    try {
+      result = await transcribeAudio(audioBuffer, mimeType, {
+        telemetry: {
+          requestId,
+          userId: user.id,
+          feature: 'audio_stt',
+          triggerSource: 'audio_transcribe_route',
+          billingTier: entitlements.tier,
+          isByok: false,
+          _totals: telemetryTotals,
+        },
+      })
+      succeeded = true
+    } finally {
+      await reconcileUserAiQuota({
+        reservationId: reservation.reservationId,
+        userId: user.id,
+        actualTokens: 0,
+        actualCostUsd: telemetryTotals.costUsd,
+        countRequest: succeeded,
+        syncAskCounter: false,
+        tier: entitlements.tier,
+      })
+    }
 
     return NextResponse.json({
       success: true,

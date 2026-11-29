@@ -681,7 +681,11 @@ export async function executeHybridSearch(
   let queryEmbedding: number[] | null = null
   if (options.enableSemantic !== false) {
     try {
-      queryEmbedding = await embedSearchQuery(cleanQuery, options.apiKey)
+      queryEmbedding = await embedSearchQuery(cleanQuery, options.apiKey, {
+        ...options.telemetry,
+        feature: options.telemetry?.feature || 'semantic_search_embedding',
+        documentId: options.telemetry?.documentId ?? filterDocId,
+      })
     } catch (err) {
       console.warn(`[Search] Semantic query embedding failed, falling back to lexical-only:`, err)
     }

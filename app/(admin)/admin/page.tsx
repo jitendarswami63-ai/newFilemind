@@ -14,6 +14,7 @@ import {
   UserCheck,
   Globe,
   Layers,
+  Cpu,
 } from 'lucide-react'
 
 export const dynamic = 'force-dynamic'
@@ -268,6 +269,19 @@ export default async function AdminOverviewPage() {
                 <span className="font-bold text-xs text-[#292720]">Audit Action Log</span>
               </div>
               <p className="text-[11px] text-[#777064]">Review immutable records of all manual grants, revocations, and edits.</p>
+            </Link>
+
+            <Link
+              href="/admin/ai-usage"
+              className="p-4 rounded-xl border border-[#10B981]/30 bg-[#FAF5EC]/50 hover:bg-[#FAF5EC] transition-all group sm:col-span-2"
+            >
+              <div className="flex items-center gap-3 mb-2">
+                <div className="p-2 rounded-lg bg-[#FFFCF5] border border-[#10B981]/40 text-[#10B981] group-hover:scale-105 transition-transform">
+                  <Cpu className="h-4 w-4" />
+                </div>
+                <span className="font-bold text-xs text-[#292720]">Live AI Usage, Token Analytics & Cost Intelligence</span>
+              </div>
+              <p className="text-[11px] text-[#777064]">Monitor real-time Gemini, NVIDIA NIM, and Deepgram consumption, per-user limits, pricing versions, FX rates, provider health, and live alerts.</p>
             </Link>
           </div>
         </div>

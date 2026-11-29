@@ -1,3 +1,5 @@
+import type { TelemetryContext } from '@/lib/ai/providers/types'
+
 export interface SearchResultItem {
   document_id: string
   filename: string
@@ -19,6 +21,7 @@ export interface HybridSearchOptions {
   enableSemantic?: boolean
   apiKey?: string
   explicitPageNumber?: number | null
+  telemetry?: TelemetryContext
 }
 
 export interface SemanticCandidate {

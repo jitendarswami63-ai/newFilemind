@@ -119,11 +119,29 @@ export async function askAiQuestion(
     explicitPageNumber
   )
 
+  const telemetryTotals = options.telemetry
+    ? { tokens: 0, costUsd: 0 }
+    : undefined
+
+  const telemetryCtx = options.telemetry
+    ? {
+        ...options.telemetry,
+        _totals: telemetryTotals,
+      }
+    : undefined
+
   const results: SearchResultItem[] = await executeHybridPassageSearch(supabase, retrievalQuery, {
     limit: MAX_EVIDENCE_ITEMS,
     documentId: options.documentId,
     apiKey: options.apiKey,
     explicitPageNumber,
+    telemetry: telemetryCtx
+      ? {
+          ...telemetryCtx,
+          feature: 'ask_ai_retrieval_embedding',
+          triggerSource: telemetryCtx.triggerSource || 'ask_ai',
+        }
+      : undefined,
   })
 
   if (results.length === 0) {
@@ -181,6 +199,13 @@ Please provide a factual, well-structured answer with inline document citations 
     model: options.model,
     apiKey: options.apiKey,
     strictByok: options.strictByok,
+    telemetry: telemetryCtx
+      ? {
+          ...telemetryCtx,
+          feature: telemetryCtx.feature || 'ask_ai',
+          triggerSource: telemetryCtx.triggerSource || 'ask_ai',
+        }
+      : undefined,
   })
 
   const generatedText = generationResult.text
@@ -232,5 +257,17 @@ Please provide a factual, well-structured answer with inline document citations 
     provider: generationResult.provider,
     model: generationResult.model,
     latencyMs: generationResult.latencyMs,
+    telemetrySummary: {
+      requestId: telemetryCtx?.requestId,
+      totalTokens:
+        telemetryTotals && telemetryTotals.tokens > 0
+          ? telemetryTotals.tokens
+          : generationResult.usage?.totalTokens ?? 0,
+      inputTokens: generationResult.usage?.inputTokens ?? null,
+      outputTokens: generationResult.usage?.outputTokens ?? null,
+      thinkingTokens: generationResult.usage?.thinkingTokens ?? null,
+      cachedTokens: generationResult.usage?.cachedTokens ?? null,
+      estimatedCostUsd: telemetryTotals ? telemetryTotals.costUsd : null,
+    },
   }
 }

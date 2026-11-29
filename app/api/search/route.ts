@@ -3,6 +3,8 @@ import { createClient } from '@/lib/supabase/server'
 import { executeHybridSearch } from '@/lib/search/hybrid-search'
 import { verifyVaultAccess } from '@/lib/auth/vault-mfa'
 import { getServerUserEntitlements } from '@/lib/subscription/plan-server'
+import { reconcileUserAiQuota, reserveUserAiQuota } from '@/lib/ai/telemetry/quota'
+import { createTelemetryRequestId } from '@/lib/ai/telemetry/recorder'
 
 export const dynamic = 'force-dynamic'
 
@@ -54,18 +56,70 @@ export async function GET(request: NextRequest) {
         ? user.app_metadata.byok_gemini_key.trim()
         : undefined
 
-    const results = await executeHybridSearch(supabase, trimmedQuery, {
-      limit,
-      documentId: docIdParam,
-      enableSemantic: entitlements.hasAiFeatures,
-      apiKey: byokApiKey,
-    })
+    const isStrictFreeByok = !entitlements.isPaidPlan && Boolean(byokApiKey)
+    let effectiveEnableSemantic = entitlements.hasAiFeatures
+    let semanticQuotaBlocked = false
+    const telemetryTotals = { tokens: 0, costUsd: 0 }
+    let reservationId: string | null = null
+    const requestId = createTelemetryRequestId()
+
+    if (effectiveEnableSemantic) {
+      const reservation = await reserveUserAiQuota({
+        userId: user.id,
+        requestId,
+        feature: 'semantic_search_embedding',
+        tier: entitlements.tier,
+        estimatedTokens: 64,
+        skipHardLimits: isStrictFreeByok,
+      })
+
+      if (!reservation.allowed) {
+        effectiveEnableSemantic = false
+        semanticQuotaBlocked = true
+      } else {
+        reservationId = reservation.reservationId
+      }
+    }
+
+    let results
+    try {
+      results = await executeHybridSearch(supabase, trimmedQuery, {
+        limit,
+        documentId: docIdParam,
+        enableSemantic: effectiveEnableSemantic,
+        apiKey: byokApiKey,
+        telemetry: effectiveEnableSemantic
+          ? {
+              requestId,
+              userId: user.id,
+              documentId: docIdParam || null,
+              feature: 'semantic_search_embedding',
+              triggerSource: 'search_api',
+              billingTier: entitlements.tier,
+              isByok: Boolean(byokApiKey),
+              _totals: telemetryTotals,
+            }
+          : undefined,
+      })
+    } finally {
+      if (reservationId || telemetryTotals.tokens > 0) {
+        await reconcileUserAiQuota({
+          reservationId,
+          userId: user.id,
+          actualTokens: telemetryTotals.tokens,
+          actualCostUsd: telemetryTotals.costUsd,
+          countRequest: telemetryTotals.tokens > 0,
+          syncAskCounter: false,
+          tier: entitlements.tier,
+        })
+      }
+    }
 
     return NextResponse.json({
       success: true,
       query: trimmedQuery,
       results,
-      semanticSearchGated: !entitlements.hasAiFeatures,
+      semanticSearchGated: !entitlements.hasAiFeatures || semanticQuotaBlocked,
       planTier: entitlements.tier,
     })
   } catch (error: unknown) {

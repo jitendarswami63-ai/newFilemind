@@ -1,5 +1,14 @@
 import 'server-only'
 import { GoogleGenAI } from '@google/genai'
+import {
+  createTelemetryRequestId,
+  recordAiAttempt,
+  startAiAttempt,
+} from '../telemetry/recorder.ts'
+import {
+  classifyProviderError,
+  extractGeminiUsageMetadata,
+} from '../telemetry/usage-extractors.ts'
 import type {
   ProviderGenerateOptions,
   ProviderGenerateResult,
@@ -76,12 +85,47 @@ export async function generateWithGemini(
     )
   )
 
+  const requestedModel = candidateModels[0] || 'gemini-flash-lite-latest'
+  const requestId = createTelemetryRequestId(options.telemetry?.requestId)
+  const counter =
+    options.telemetry?._attemptCounter || {
+      current: options.telemetry?.attemptOffset ?? 0,
+    }
+  const feature = options.telemetry?.feature || 'ask_ai'
+  const triggerSource = options.telemetry?.triggerSource || feature
+  const isByok = Boolean(
+    options.telemetry?.isByok || (options.apiKey && options.apiKey.trim().length > 0)
+  )
+
   let lastError: unknown = null
 
-  for (const modelName of candidateModels) {
+  for (let modelIndex = 0; modelIndex < candidateModels.length; modelIndex++) {
+    const modelName = candidateModels[modelIndex]
     for (let attempt = 0; attempt < 3; attempt++) {
       const startTime = Date.now()
       let timeoutHandle: NodeJS.Timeout | null = null
+      counter.current += 1
+      const attemptNumber = counter.current
+      const isFallback = Boolean(
+        options.telemetry?.isCrossProviderFallback || modelIndex > 0
+      )
+
+      await startAiAttempt({
+        requestId,
+        attemptNumber,
+        userId: options.telemetry?.userId,
+        documentId: options.telemetry?.documentId,
+        billingTier: options.telemetry?.billingTier,
+        provider: 'gemini',
+        requestedModel,
+        actualModel: modelName,
+        feature,
+        operationType: 'generate_content',
+        triggerSource,
+        isFallback,
+        isByok,
+      })
+
       try {
         const genPromise = client.models.generateContent({
           model: modelName,
@@ -99,19 +143,91 @@ export async function generateWithGemini(
 
         const response = await Promise.race([genPromise, timeoutPromise])
         const latencyMs = Date.now() - startTime
+        const usage = extractGeminiUsageMetadata(response, { operationType: 'generate' })
 
         if (response && response.text) {
+          const outcome = await recordAiAttempt({
+            requestId,
+            attemptNumber,
+            userId: options.telemetry?.userId,
+            documentId: options.telemetry?.documentId,
+            billingTier: options.telemetry?.billingTier,
+            provider: 'gemini',
+            requestedModel,
+            actualModel: modelName,
+            feature,
+            operationType: 'generate_content',
+            triggerSource,
+            isFallback,
+            isByok,
+            requestStatus: 'completed',
+            usage,
+            durationMs: latencyMs,
+          })
+          if (options.telemetry?._totals) {
+            options.telemetry._totals.tokens += outcome.totalTokens
+            options.telemetry._totals.costUsd += outcome.estimatedCostUsd ?? 0
+          }
+
           return {
             text: response.text.trim(),
             model: modelName,
             provider: 'gemini',
             latencyMs,
+            usage,
+            attemptCount: attemptNumber,
+            isFallback,
           }
         }
+
+        await recordAiAttempt({
+          requestId,
+          attemptNumber,
+          userId: options.telemetry?.userId,
+          documentId: options.telemetry?.documentId,
+          billingTier: options.telemetry?.billingTier,
+          provider: 'gemini',
+          requestedModel,
+          actualModel: modelName,
+          feature,
+          operationType: 'generate_content',
+          triggerSource,
+          isFallback,
+          isByok,
+          requestStatus: 'failed',
+          usage,
+          durationMs: latencyMs,
+          errorCode: 'EMPTY_RESPONSE',
+          errorSummary: `Gemini model ${modelName} returned empty text payload.`,
+        })
       } catch (err: unknown) {
         lastError = err
+        const latencyMs = Date.now() - startTime
+        const classified = classifyProviderError(err)
         const isQuota = isQuotaExhaustedError(err)
         const isTransient = isTransientError(err)
+
+        await recordAiAttempt({
+          requestId,
+          attemptNumber,
+          userId: options.telemetry?.userId,
+          documentId: options.telemetry?.documentId,
+          billingTier: options.telemetry?.billingTier,
+          provider: 'gemini',
+          requestedModel,
+          actualModel: modelName,
+          feature,
+          operationType: 'generate_content',
+          triggerSource,
+          isFallback,
+          isByok,
+          requestStatus: 'failed',
+          usage: null,
+          durationMs: latencyMs,
+          httpStatus: classified.httpStatus,
+          errorCode: classified.errorCode,
+          errorSummary: classified.errorSummary,
+        })
 
         console.warn(
           `[Gemini Provider] Model ${modelName} attempt ${attempt + 1}/3 error:`,

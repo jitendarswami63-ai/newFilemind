@@ -5,6 +5,7 @@ import { processUniversalFile } from '@/lib/files/processing-engine'
 import { isSameOrigin } from '@/lib/validation/origin'
 import { verifyVaultAccess } from '@/lib/auth/vault-mfa'
 import { getServerUserEntitlements } from '@/lib/subscription/plan-server'
+import { reconcileUserAiQuota, reserveUserAiQuota } from '@/lib/ai/telemetry/quota'
 import { storageService } from '@/lib/storage/storage-service'
 import { detectFileFormat } from '@/lib/files/file-types'
 import { PDFDocument } from 'pdf-lib'
@@ -34,6 +35,29 @@ export async function POST(request: Request) {
     typeof user.app_metadata?.byok_gemini_key === 'string' && user.app_metadata.byok_gemini_key.trim()
       ? user.app_metadata.byok_gemini_key.trim()
       : undefined
+  const isStrictFreeByok = !entitlements.isPaidPlan && Boolean(byokApiKey)
+
+  if (entitlements.hasAiFeatures) {
+    const queueRes = await reserveUserAiQuota({
+      userId: user.id,
+      feature: 'document_extraction',
+      tier: entitlements.tier,
+      estimatedTokens: 0,
+      skipHardLimits: isStrictFreeByok,
+    })
+    if (!queueRes.allowed) {
+      return NextResponse.json(
+        { error: queueRes.statusMessage || 'AI usage limit reached.', code: queueRes.reasonCode },
+        { status: 429 }
+      )
+    }
+    await reconcileUserAiQuota({
+      reservationId: queueRes.reservationId,
+      userId: user.id,
+      countRequest: false,
+      tier: entitlements.tier,
+    })
+  }
 
   let body: { documentId?: string } = {}
   try {

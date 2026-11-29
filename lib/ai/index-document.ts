@@ -25,6 +25,10 @@ import {
   DEFAULT_VERCEL_INDEXING_WALL_TIME_MS,
   LOCAL_INDEXING_WALL_TIME_MS,
 } from './indexing-budget'
+import { broadcastJobStatusChange } from './telemetry/recorder'
+import { reconcileUserAiQuota } from './telemetry/quota'
+import { getServerUserTier } from '@/lib/subscription/plan-server'
+import type { BillingTier, TelemetryContext } from './providers/types'
 
 const GEMINI_WAVE_TOKEN_BUDGET = 20_000
 const NVIDIA_WAVE_TOKEN_BUDGET = 2_500_000
@@ -35,7 +39,7 @@ const DEFAULT_WAVE_WALL_TIME_MS = 28_000
 export async function indexDocument(
   documentId: string,
   apiKeyOverride?: string,
-  options?: { maxWallTimeMs?: number }
+  options?: { maxWallTimeMs?: number; triggerSource?: string; feature?: string }
 ): Promise<boolean> {
   const waveStartedAt = Date.now()
   const embeddingProvider = getActiveEmbeddingProvider()
@@ -70,6 +74,23 @@ export async function indexDocument(
   }
 
   console.log(`[DocumentIndex] docId=${documentId} stage=acquire attempt=1 status=acquired`)
+
+  let ownerTier: BillingTier = 'free'
+  try {
+    ownerTier = await getServerUserTier({ id: authoritativeUserId })
+  } catch {}
+
+  const featureName = options?.feature || 'semantic_indexing_embedding'
+  const triggerSource = options?.triggerSource || (isNvidia ? 'indexing_worker' : 'indexing_wave')
+  const telemetryTotals = { tokens: 0, costUsd: 0 }
+
+  await broadcastJobStatusChange({
+    documentId,
+    userId: authoritativeUserId,
+    feature: featureName,
+    status: 'indexing_started',
+    detail: `provider=${embeddingProvider}`,
+  })
 
   let completedCount = 0
   let totalChunksCount = 0
@@ -153,11 +174,28 @@ export async function indexDocument(
       `[DocumentIndex] docId=${documentId} provider=${embeddingProvider} stage=embedding attempt=1 status=started completed=${completedCount}/${chunks.length} waveChunks=${waveChunks.length} estTokens=${waveTokens}`
     )
 
+    const indexingTelemetry: TelemetryContext = {
+      userId: authoritativeUserId,
+      documentId,
+      feature: featureName,
+      triggerSource,
+      billingTier: ownerTier,
+      isByok: Boolean(!isNvidia && effectiveApiKey),
+      _totals: telemetryTotals,
+    }
+
     for (let i = 0; i < waveChunks.length; i += microBatchChunks) {
       // Stop cleanly before serverless maxDuration terminates mid-batch with a dangling lock.
       if (i > 0 && Date.now() - waveStartedAt >= maxWallTimeMs) {
         const cooldownMsg = `Time-budgeted wave saved (${completedCount}/${chunks.length} chunks). Ready to resume next wave immediately.`
         await pauseIndexingForCooldown(documentId, authoritativeUserId, token, cooldownMsg)
+        await broadcastJobStatusChange({
+          documentId,
+          userId: authoritativeUserId,
+          feature: featureName,
+          status: 'indexing_wave_paused',
+          detail: `${completedCount}/${chunks.length} chunks saved`,
+        })
         console.log(
           `[DocumentIndex] docId=${documentId} stage=wall_time_pause completed=${completedCount}/${chunks.length} elapsedMs=${Date.now() - waveStartedAt}`
         )
@@ -168,7 +206,8 @@ export async function indexDocument(
       const embeddingMap = await embedChunksConcurrently(
         microBatch.map((c) => ({ chunk_index: c.chunk_index, content: c.content })),
         doc.filename,
-        effectiveApiKey || undefined
+        effectiveApiKey || undefined,
+        indexingTelemetry
       )
 
       const microPayload: ChunkInsertPayload[] = microBatch.map((c) => {
@@ -216,6 +255,14 @@ export async function indexDocument(
       return false
     }
 
+    await broadcastJobStatusChange({
+      documentId,
+      userId: authoritativeUserId,
+      feature: featureName,
+      status: 'indexing_completed',
+      detail: `${chunks.length} chunks indexed`,
+    })
+
     console.log(`[DocumentIndex] docId=${documentId} stage=finalize attempt=1 status=completed chunks=${chunks.length}`)
     return true
   } catch (err: unknown) {
@@ -230,6 +277,13 @@ export async function indexDocument(
       const providerLabel = isNvidia ? 'NVIDIA NIM' : 'Gemini'
       const cooldownMsg = `Paused for ${providerLabel} 1-minute rate limit (${completedCount}/${totalChunksCount || '?'} chunks saved). Ready to resume after ~65s.`
       await pauseIndexingForCooldown(documentId, authoritativeUserId, token, cooldownMsg)
+      await broadcastJobStatusChange({
+        documentId,
+        userId: authoritativeUserId,
+        feature: featureName,
+        status: 'indexing_rate_limit_paused',
+        detail: cooldownMsg,
+      })
       console.warn(`[DocumentIndex] docId=${documentId} stage=rate_limit_pause completed=${completedCount}/${totalChunksCount}`)
       return false
     }
@@ -240,8 +294,27 @@ export async function indexDocument(
     const failedCommitted = await markIndexingFailed(documentId, authoritativeUserId, token, errorMsg.slice(0, 500))
     if (!failedCommitted) {
       console.warn(`[DocumentIndex] docId=${documentId} stage=fail attempt=1 status=stale_aborted`)
+    } else {
+      await broadcastJobStatusChange({
+        documentId,
+        userId: authoritativeUserId,
+        feature: featureName,
+        status: 'indexing_failed',
+        detail: errorMsg.slice(0, 180),
+      })
     }
 
     return false
+  } finally {
+    if (telemetryTotals.tokens > 0 || telemetryTotals.costUsd > 0) {
+      await reconcileUserAiQuota({
+        userId: authoritativeUserId,
+        actualTokens: telemetryTotals.tokens,
+        actualCostUsd: telemetryTotals.costUsd,
+        countRequest: false,
+        syncAskCounter: false,
+        tier: ownerTier,
+      })
+    }
   }
 }

@@ -1,4 +1,5 @@
 import 'server-only'
+import { createTelemetryRequestId } from '../telemetry/recorder.ts'
 import type {
   LLMProvider,
   ProviderGenerateOptions,
@@ -48,11 +49,21 @@ export {
 export async function generateAnswerWithProvider(
   options: ProviderGenerateOptions & { preferredProvider?: LLMProvider }
 ): Promise<ProviderGenerateResult> {
+  const sharedCounter = options.telemetry?._attemptCounter || {
+    current: options.telemetry?.attemptOffset ?? 0,
+  }
+  const sharedRequestId = createTelemetryRequestId(options.telemetry?.requestId)
+  const baseTelemetry = {
+    ...options.telemetry,
+    requestId: sharedRequestId,
+    _attemptCounter: sharedCounter,
+  }
+
   if (options.strictByok) {
     if (!options.apiKey) {
       throw new Error('BYOK Gemini API key is required for Free-tier AI access.')
     }
-    return generateWithGemini(options)
+    return generateWithGemini({ ...options, telemetry: { ...baseTelemetry, isByok: true } })
   }
 
   const primaryProvider = options.preferredProvider || getActiveProvider()
@@ -62,11 +73,14 @@ export async function generateAnswerWithProvider(
       console.warn(
         '[AI Provider] NVIDIA NIM requested via configuration, but NVIDIA_API_KEY is not set. Gracefully falling back to Gemini.'
       )
-      return generateWithGemini(options)
+      return generateWithGemini({
+        ...options,
+        telemetry: { ...baseTelemetry, isCrossProviderFallback: true },
+      })
     }
 
     try {
-      return await generateWithNvidiaNim(options)
+      return await generateWithNvidiaNim({ ...options, telemetry: baseTelemetry })
     } catch (nvidiaErr: unknown) {
       console.warn(
         '[AI Provider] NVIDIA NIM generation failed. Evaluating fallback to Gemini:',
@@ -75,7 +89,10 @@ export async function generateAnswerWithProvider(
 
       if (process.env.GEMINI_API_KEY || options.apiKey) {
         console.log('[AI Provider] Executing fallback to Gemini provider.')
-        return generateWithGemini(options)
+        return generateWithGemini({
+          ...options,
+          telemetry: { ...baseTelemetry, isCrossProviderFallback: true },
+        })
       }
 
       throw nvidiaErr
@@ -84,13 +101,16 @@ export async function generateAnswerWithProvider(
 
   // Default: Gemini provider
   try {
-    return await generateWithGemini(options)
+    return await generateWithGemini({ ...options, telemetry: baseTelemetry })
   } catch (geminiErr: unknown) {
     if (isQuotaExhaustedError(geminiErr) && isNvidiaConfigured()) {
       console.warn(
         '[AI Provider] Gemini quota exhausted. Automatically routing request to NVIDIA NIM fallback.'
       )
-      return generateWithNvidiaNim(options)
+      return generateWithNvidiaNim({
+        ...options,
+        telemetry: { ...baseTelemetry, isCrossProviderFallback: true },
+      })
     }
 
     throw geminiErr

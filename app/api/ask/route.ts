@@ -3,7 +3,9 @@ import { createClient } from '@/lib/supabase/server'
 import { askAiQuestion, sanitizeAskAiError } from '@/lib/ai/ask-ai'
 import { verifyVaultAccess } from '@/lib/auth/vault-mfa'
 import { hasActiveBiometricLease } from '@/lib/auth/webauthn'
-import { getServerUserEntitlements, incrementUserAiUsage } from '@/lib/subscription/plan-server'
+import { getServerUserEntitlements } from '@/lib/subscription/plan-server'
+import { reconcileUserAiQuota, reserveUserAiQuota } from '@/lib/ai/telemetry/quota'
+import { createTelemetryRequestId } from '@/lib/ai/telemetry/recorder'
 import { isSameOrigin } from '@/lib/validation/origin'
 import { z } from 'zod'
 
@@ -64,18 +66,6 @@ export async function POST(request: NextRequest) {
           currentTier: entitlements.tier,
         },
         { status: 403 }
-      )
-    }
-
-    if (!entitlements.hasByok && entitlements.remainingAiCount <= 0) {
-      return NextResponse.json(
-        {
-          error: `Monthly AI query allowance reached (${entitlements.monthlyAiAllowance} queries limit). Your allowance resets at the start of your billing cycle. Upgrade to Elite or connect your own Gemini API key in Settings.`,
-          code: 'AI_ALLOWANCE_EXCEEDED',
-          usedCount: entitlements.usedAiCount,
-          monthlyAllowance: entitlements.monthlyAiAllowance,
-        },
-        { status: 429 }
       )
     }
 
@@ -355,17 +345,81 @@ export async function POST(request: NextRequest) {
         ? user.app_metadata.byok_gemini_key.trim()
         : undefined
 
-    const result = await askAiQuestion(supabase, {
-      question,
-      documentId,
-      history: historyToUse,
-      provider,
-      model,
-      apiKey: byokApiKey,
-      strictByok: !entitlements.isPaidPlan && Boolean(byokApiKey),
+    const isStrictFreeByok = !entitlements.isPaidPlan && Boolean(byokApiKey)
+    const requestId = createTelemetryRequestId()
+    const reservation = await reserveUserAiQuota({
+      userId: user.id,
+      requestId,
+      feature: 'ask_ai',
+      tier: entitlements.tier,
+      estimatedTokens: 2000,
+      skipHardLimits: isStrictFreeByok,
     })
 
-    await incrementUserAiUsage(user.id)
+    if (!reservation.allowed) {
+      return NextResponse.json(
+        {
+          error:
+            reservation.statusMessage ||
+            `Monthly AI query allowance reached (${entitlements.monthlyAiAllowance} queries limit).`,
+          code: reservation.reasonCode || 'AI_ALLOWANCE_EXCEEDED',
+          usedCount: reservation.used ?? entitlements.usedAiCount,
+          monthlyAllowance: reservation.limit ?? entitlements.monthlyAiAllowance,
+        },
+        { status: 429 }
+      )
+    }
+
+    if (!reservation.reservationId && !entitlements.hasByok && entitlements.remainingAiCount <= 0) {
+      return NextResponse.json(
+        {
+          error: `Monthly AI query allowance reached (${entitlements.monthlyAiAllowance} queries limit). Your allowance resets at the start of your billing cycle. Upgrade to Elite or connect your own Gemini API key in Settings.`,
+          code: 'AI_ALLOWANCE_EXCEEDED',
+          usedCount: entitlements.usedAiCount,
+          monthlyAllowance: entitlements.monthlyAiAllowance,
+        },
+        { status: 429 }
+      )
+    }
+
+    let result
+    let aiSucceeded = false
+    try {
+      result = await askAiQuestion(supabase, {
+        question,
+        documentId,
+        history: historyToUse,
+        provider,
+        model,
+        apiKey: byokApiKey,
+        strictByok: isStrictFreeByok,
+        telemetry: {
+          requestId,
+          userId: user.id,
+          documentId: documentId || null,
+          feature: 'ask_ai',
+          triggerSource: 'ask_ai_route',
+          billingTier: entitlements.tier,
+          isByok: Boolean(byokApiKey),
+        },
+      })
+      aiSucceeded = true
+    } finally {
+      if (reservation.reservationId) {
+        await reconcileUserAiQuota({
+          reservationId: reservation.reservationId,
+          userId: user.id,
+          actualTokens: result?.telemetrySummary?.totalTokens ?? 0,
+          actualCostUsd: result?.telemetrySummary?.estimatedCostUsd ?? 0,
+          countRequest: aiSucceeded,
+          syncAskCounter: aiSucceeded,
+          tier: entitlements.tier,
+        })
+      } else if (aiSucceeded) {
+        const { incrementUserAiUsage } = await import('@/lib/subscription/plan-server')
+        await incrementUserAiUsage(user.id)
+      }
+    }
 
     if (activeConvId) {
       try {

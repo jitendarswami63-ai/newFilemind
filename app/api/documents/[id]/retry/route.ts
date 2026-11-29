@@ -5,6 +5,7 @@ import { processUniversalFile } from '@/lib/files/processing-engine'
 import { isSameOrigin } from '@/lib/validation/origin'
 import { verifyVaultAccess } from '@/lib/auth/vault-mfa'
 import { getServerUserEntitlements } from '@/lib/subscription/plan-server'
+import { reconcileUserAiQuota, reserveUserAiQuota } from '@/lib/ai/telemetry/quota'
 import { storageService } from '@/lib/storage/storage-service'
 import { detectFileFormat } from '@/lib/files/file-types'
 import { PDFDocument } from 'pdf-lib'
@@ -73,6 +74,27 @@ export async function POST(
           { status: 403 }
         )
       }
+      const isStrictFreeByok = !entitlements.isPaidPlan && Boolean(byokApiKey)
+      const idxReservation = await reserveUserAiQuota({
+        userId: user.id,
+        feature: 'semantic_indexing_embedding',
+        tier: entitlements.tier,
+        estimatedTokens: 0,
+        skipHardLimits: isStrictFreeByok,
+      })
+      if (!idxReservation.allowed) {
+        return NextResponse.json(
+          { error: idxReservation.statusMessage || 'AI usage limit reached.', code: idxReservation.reasonCode },
+          { status: 429 }
+        )
+      }
+      await reconcileUserAiQuota({
+        reservationId: idxReservation.reservationId,
+        userId: user.id,
+        countRequest: false,
+        tier: entitlements.tier,
+      })
+
       after(async () => {
         const { getServiceRoleClient } = await import('@/lib/ai/service-role-worker')
         const adminClient = getServiceRoleClient()
@@ -90,7 +112,10 @@ export async function POST(
           .eq('user_id', user.id)
 
         const { indexDocument } = await import('@/lib/ai/index-document')
-        await indexDocument(id, byokApiKey)
+        await indexDocument(id, byokApiKey, {
+          triggerSource: 'manual_retry_indexing',
+          feature: 'semantic_indexing_embedding',
+        })
       })
 
       return NextResponse.json({
@@ -155,6 +180,27 @@ export async function POST(
       documentId: id,
     })
   }
+
+  const isStrictFreeByok = !entitlements.isPaidPlan && Boolean(byokApiKey)
+  const procReservation = await reserveUserAiQuota({
+    userId: user.id,
+    feature: 'document_extraction',
+    tier: entitlements.tier,
+    estimatedTokens: 0,
+    skipHardLimits: isStrictFreeByok,
+  })
+  if (!procReservation.allowed) {
+    return NextResponse.json(
+      { error: procReservation.statusMessage || 'AI usage limit reached.', code: procReservation.reasonCode },
+      { status: 429 }
+    )
+  }
+  await reconcileUserAiQuota({
+    reservationId: procReservation.reservationId,
+    userId: user.id,
+    countRequest: false,
+    tier: entitlements.tier,
+  })
 
   after(async () => {
     await processUniversalFile(id, undefined, byokApiKey)

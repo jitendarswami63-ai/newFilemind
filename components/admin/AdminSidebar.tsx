@@ -12,6 +12,7 @@ import {
   Layers,
   HardDrive,
   BarChart3,
+  Cpu,
   FileText,
   ArrowLeft,
   ShieldCheck,
@@ -60,6 +61,12 @@ const navItems = [
     href: '/admin/storage',
     icon: HardDrive,
     badge: null,
+  },
+  {
+    name: 'AI Usage & Cost',
+    href: '/admin/ai-usage',
+    icon: Cpu,
+    badge: 'LIVE',
   },
   {
     name: 'Analytics',

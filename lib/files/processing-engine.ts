@@ -18,6 +18,10 @@ import {
   analyzeImageWithGemini,
   DocumentMetadataResult,
 } from '@/lib/ai/metadata-synthesizer'
+import type { BillingTier, TelemetryContext } from '@/lib/ai/providers/types'
+import { broadcastJobStatusChange } from '@/lib/ai/telemetry/recorder'
+import { reconcileUserAiQuota } from '@/lib/ai/telemetry/quota'
+import { getServerUserTier } from '@/lib/subscription/plan-server'
 
 function createAdminClient() {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL!
@@ -67,10 +71,28 @@ export type FileProcessor = (
     file_size: number | null
     mime_type: string
     byokApiKey?: string
+    billingTier?: BillingTier
+    _telemetryTotals?: { tokens: number; costUsd: number }
   },
   buffer: Buffer,
   format: FileFormatDefinition
 ) => Promise<ProcessingResult>
+
+function buildEngineTelemetry(
+  doc: Parameters<FileProcessor>[1],
+  documentId: string,
+  feature: string
+): TelemetryContext {
+  return {
+    userId: doc.user_id,
+    documentId,
+    feature,
+    triggerSource: 'universal_ingestion',
+    billingTier: doc.billingTier || 'free',
+    isByok: Boolean(doc.byokApiKey),
+    _totals: doc._telemetryTotals,
+  }
+}
 
 export class ProcessingEngineRegistry {
   private processors = new Map<string, FileProcessor>()
@@ -154,6 +176,7 @@ const documentProcessor: FileProcessor = async (documentId, doc, buffer, format)
       filename: doc.filename,
       candidateModels,
       formatLabel: format.label,
+      telemetry: buildEngineTelemetry(doc, documentId, 'document_metadata_synthesis'),
     })
   } else {
     aiResult = {
@@ -186,7 +209,10 @@ const documentProcessor: FileProcessor = async (documentId, doc, buffer, format)
 
   // Trigger semantic embedding index
   try {
-    await indexDocument(documentId, doc.byokApiKey)
+    await indexDocument(documentId, doc.byokApiKey, {
+      triggerSource: 'universal_ingestion',
+      feature: 'semantic_indexing_embedding',
+    })
   } catch (err) {
     console.warn(`[ProcessingEngine] Semantic indexing warning for ${doc.filename}:`, err)
   }
@@ -245,6 +271,7 @@ const presentationProcessor: FileProcessor = async (documentId, doc, buffer, for
       filename: doc.filename,
       candidateModels,
       formatLabel: 'Presentation Deck',
+      telemetry: buildEngineTelemetry(doc, documentId, 'document_metadata_synthesis'),
     })
   } else {
     aiResult = {
@@ -275,7 +302,10 @@ const presentationProcessor: FileProcessor = async (documentId, doc, buffer, for
     .eq('id', documentId)
 
   try {
-    await indexDocument(documentId, doc.byokApiKey)
+    await indexDocument(documentId, doc.byokApiKey, {
+      triggerSource: 'universal_ingestion',
+      feature: 'semantic_indexing_embedding',
+    })
   } catch (idxErr) {
     console.warn(`[ProcessingEngine] Indexing warning for ${doc.filename}:`, idxErr)
   }
@@ -338,6 +368,7 @@ const spreadsheetProcessor: FileProcessor = async (documentId, doc, buffer, form
       filename: doc.filename,
       candidateModels,
       formatLabel: 'Spreadsheet',
+      telemetry: buildEngineTelemetry(doc, documentId, 'document_metadata_synthesis'),
     })
   } else {
     const tags = ['Spreadsheet', format.extension.toUpperCase()]
@@ -371,7 +402,10 @@ const spreadsheetProcessor: FileProcessor = async (documentId, doc, buffer, form
     .eq('id', documentId)
 
   try {
-    await indexDocument(documentId, doc.byokApiKey)
+    await indexDocument(documentId, doc.byokApiKey, {
+      triggerSource: 'universal_ingestion',
+      feature: 'semantic_indexing_embedding',
+    })
   } catch (idxErr) {
     console.warn(`[ProcessingEngine] Indexing warning for ${doc.filename}:`, idxErr)
   }
@@ -425,6 +459,7 @@ const codeProcessor: FileProcessor = async (documentId, doc, buffer, format) => 
       filename: doc.filename,
       candidateModels,
       formatLabel: format.label,
+      telemetry: buildEngineTelemetry(doc, documentId, 'document_metadata_synthesis'),
     })
   } else {
     const langTag = format.extension.toUpperCase()
@@ -457,7 +492,10 @@ const codeProcessor: FileProcessor = async (documentId, doc, buffer, format) => 
     .eq('id', documentId)
 
   try {
-    await indexDocument(documentId, doc.byokApiKey)
+    await indexDocument(documentId, doc.byokApiKey, {
+      triggerSource: 'universal_ingestion',
+      feature: 'semantic_indexing_embedding',
+    })
   } catch (idxErr) {
     console.warn(`[ProcessingEngine] Indexing warning for ${doc.filename}:`, idxErr)
   }
@@ -486,6 +524,7 @@ const imageProcessor: FileProcessor = async (documentId, doc, buffer, format) =>
       mimeType: format.mimeType,
       filename: doc.filename,
       candidateModels,
+      telemetry: buildEngineTelemetry(doc, documentId, 'image_ocr_analysis'),
     })
   } else {
     const cleanName = doc.filename.replace(/\.[a-zA-Z0-9]+$/i, '').replace(/[-_]/g, ' ')
@@ -535,7 +574,10 @@ const imageProcessor: FileProcessor = async (documentId, doc, buffer, format) =>
 
   // Trigger semantic embedding so images are searchable via OCR and visual description
   try {
-    await indexDocument(documentId, doc.byokApiKey)
+    await indexDocument(documentId, doc.byokApiKey, {
+      triggerSource: 'universal_ingestion',
+      feature: 'semantic_indexing_embedding',
+    })
   } catch (idxErr) {
     console.warn(`[ProcessingEngine] Indexing warning for ${doc.filename}:`, idxErr)
   }
@@ -711,6 +753,8 @@ export async function processUniversalFile(
     mime_type: string
     status: string
     byokApiKey?: string
+    billingTier?: BillingTier
+    _telemetryTotals?: { tokens: number; costUsd: number }
   } | null = null
 
   const { data, error } = await admin
@@ -749,6 +793,13 @@ export async function processUniversalFile(
     } catch {}
   }
   doc.byokApiKey = effectiveByok
+  let ownerTier: BillingTier = 'free'
+  try {
+    ownerTier = await getServerUserTier({ id: doc.user_id })
+  } catch {}
+  doc.billingTier = ownerTier
+  const engineTelemetryTotals = { tokens: 0, costUsd: 0 }
+  doc._telemetryTotals = engineTelemetryTotals
 
   const format = detectFileFormat(doc.filename, doc.mime_type)
 
@@ -756,6 +807,14 @@ export async function processUniversalFile(
   if (format.extension.toLowerCase() === 'pdf' || format.mimeType === 'application/pdf') {
     return await processPdfDocument(documentId, preAcquiredToken, effectiveByok)
   }
+
+  await broadcastJobStatusChange({
+    documentId,
+    userId: doc.user_id,
+    feature: 'document_extraction',
+    status: 'universal_processing_started',
+    detail: format.label,
+  })
 
   const SERVERLESS_TIMEOUT_MS = 50_000
   let timeoutTimer: NodeJS.Timeout | null = null
@@ -786,6 +845,15 @@ export async function processUniversalFile(
 
       const processor = processingRegistry.getProcessor(format.category)
       const result = await processor(documentId, doc, buffer, format)
+      if (result.success) {
+        await broadcastJobStatusChange({
+          documentId,
+          userId: doc.user_id,
+          feature: 'document_extraction',
+          status: 'universal_processing_completed',
+          detail: result.category,
+        })
+      }
       return result.success
     }
 
@@ -793,6 +861,14 @@ export async function processUniversalFile(
   } catch (procErr: unknown) {
     const errMsg = procErr instanceof Error ? procErr.message : 'Universal document processing failed'
     console.error(`[UniversalProcessing] Error processing ${doc.filename}:`, procErr)
+
+    await broadcastJobStatusChange({
+      documentId,
+      userId: doc.user_id,
+      feature: 'document_extraction',
+      status: 'universal_processing_failed',
+      detail: errMsg.slice(0, 180),
+    })
 
     await admin
       .from('documents')
@@ -807,5 +883,15 @@ export async function processUniversalFile(
     return false
   } finally {
     if (timeoutTimer) clearTimeout(timeoutTimer)
+    if (engineTelemetryTotals.tokens > 0 || engineTelemetryTotals.costUsd > 0) {
+      await reconcileUserAiQuota({
+        userId: doc.user_id,
+        actualTokens: engineTelemetryTotals.tokens,
+        actualCostUsd: engineTelemetryTotals.costUsd,
+        countRequest: true,
+        syncAskCounter: false,
+        tier: ownerTier,
+      })
+    }
   }
 }

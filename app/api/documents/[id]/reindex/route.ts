@@ -10,6 +10,7 @@ import {
 import { isSameOrigin } from '@/lib/validation/origin'
 import { verifyVaultAccess } from '@/lib/auth/vault-mfa'
 import { getServerUserEntitlements } from '@/lib/subscription/plan-server'
+import { reconcileUserAiQuota, reserveUserAiQuota } from '@/lib/ai/telemetry/quota'
 
 export const dynamic = 'force-dynamic'
 export const maxDuration = 60
@@ -110,13 +111,43 @@ export async function POST(
     typeof user.app_metadata?.byok_gemini_key === 'string' && user.app_metadata.byok_gemini_key.trim()
       ? user.app_metadata.byok_gemini_key.trim()
       : undefined
+  const isStrictFreeByok = !entitlements.isPaidPlan && Boolean(byokApiKey)
+
+  const reservation = await reserveUserAiQuota({
+    userId: user.id,
+    feature: 'semantic_indexing_embedding',
+    tier: entitlements.tier,
+    estimatedTokens: 0,
+    skipHardLimits: isStrictFreeByok,
+  })
+  if (!reservation.allowed) {
+    return NextResponse.json(
+      {
+        error: reservation.statusMessage || 'AI usage limit reached.',
+        code: reservation.reasonCode || 'AI_LIMIT_EXCEEDED',
+      },
+      { status: 429 }
+    )
+  }
+  await reconcileUserAiQuota({
+    reservationId: reservation.reservationId,
+    userId: user.id,
+    actualTokens: 0,
+    actualCostUsd: 0,
+    countRequest: true,
+    tier: entitlements.tier,
+  })
 
   const waveMaxWallTimeMs =
     process.env.VERCEL === '1' ? DEFAULT_VERCEL_INDEXING_WALL_TIME_MS : LOCAL_INDEXING_WALL_TIME_MS
 
   after(async () => {
     try {
-      await indexDocument(id, byokApiKey, { maxWallTimeMs: waveMaxWallTimeMs })
+      await indexDocument(id, byokApiKey, {
+        maxWallTimeMs: waveMaxWallTimeMs,
+        triggerSource: isResume ? 'manual_reindex_resume' : 'manual_reindex',
+        feature: 'semantic_indexing_embedding',
+      })
     } catch (err) {
       console.error(`[DocumentIndex] Background reindex error for doc ${id}:`, err)
     }
