@@ -4,6 +4,10 @@ import React, { useEffect, useState, useCallback, useRef, useTransition } from '
 import { DocumentCard } from './DocumentCard'
 import type { DocumentItem, PaginationMeta, FilterStatus } from '@/types'
 import {
+  getIndexingCooldownRequirement,
+  shouldAutoResumeIndexing,
+} from '@/lib/ai/indexing-budget'
+import {
   FileQuestion,
   UploadCloud,
   RefreshCw,
@@ -183,18 +187,19 @@ export function DocumentList() {
 
         const nowMs = Date.now()
         for (const d of docsRef.current) {
-          if (d.status === 'completed' && d.embedding_status === 'processing') {
-            const lockExpired =
-              !d.embedding_locked_at ||
-              nowMs - new Date(d.embedding_locked_at).getTime() >= 2 * 60 * 1000
-            const needsRateCooldown = /cooling down|rate limit|65s|tpm/i.test(d.embedding_error || '')
-            const requiredGapMs = needsRateCooldown ? 65_000 : 3_000
-            const cooldownElapsed = d.updated_at
-              ? nowMs - new Date(d.updated_at).getTime() >= requiredGapMs
-              : true
+          if (
+            shouldAutoResumeIndexing({
+              status: d.status,
+              embeddingStatus: d.embedding_status,
+              embeddingLockedAt: d.embedding_locked_at,
+              embeddingError: d.embedding_error,
+              updatedAt: d.updated_at,
+              nowMs,
+            })
+          ) {
+            const { requiredGapMs } = getIndexingCooldownRequirement(d.embedding_error)
             const lastTriggered = lastEmbeddingResumeRef.current[d.id] || 0
-
-            if (lockExpired && cooldownElapsed && nowMs - lastTriggered >= requiredGapMs) {
+            if (nowMs - lastTriggered >= requiredGapMs) {
               lastEmbeddingResumeRef.current[d.id] = nowMs
               fetch(`/api/documents/${d.id}/reindex?resume=true`, { method: 'POST' }).catch(() => {})
             }

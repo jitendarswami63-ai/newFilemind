@@ -4,6 +4,7 @@ import { createClient, SupabaseClient } from '@supabase/supabase-js'
 import { STORAGE_BUCKET } from '@/lib/constants'
 import { storageService, StorageProvider } from '@/lib/storage/storage-service'
 import { NormalizedMetadataItem } from './schema'
+import { STALE_INDEXING_LOCK_MS } from './indexing-budget'
 
 export interface AuthoritativeDocument {
   id: string
@@ -428,9 +429,9 @@ export async function acquireIndexingLock(
     return data as string
   }
 
-  // Reclaim paused cooldown waves (locked_at IS NULL) or stale worker waves (locked_at > 2m old)
+  // Reclaim paused cooldown waves (locked_at IS NULL) or stale worker waves (locked_at >= STALE_INDEXING_LOCK_MS)
   const fallbackToken = crypto.randomUUID()
-  const twoMinutesAgoIso = new Date(Date.now() - 2 * 60 * 1000).toISOString()
+  const staleLockIso = new Date(Date.now() - STALE_INDEXING_LOCK_MS).toISOString()
   const nowIso = new Date().toISOString()
 
   const { data: resumed } = await client
@@ -447,7 +448,7 @@ export async function acquireIndexingLock(
     .eq('user_id', authoritativeUserId)
     .eq('status', 'completed')
     .eq('embedding_status', 'processing')
-    .or(`embedding_locked_at.is.null,embedding_locked_at.lt.${twoMinutesAgoIso}`)
+    .or(`embedding_locked_at.is.null,embedding_locked_at.lt.${staleLockIso}`)
     .select('embedding_token')
     .maybeSingle()
 
@@ -511,7 +512,7 @@ export async function saveEmbeddedChunkWave(
     return false
   }
 
-  const UPSERT_BATCH = 50
+  const UPSERT_BATCH = 100
   for (let i = 0; i < chunks.length; i += UPSERT_BATCH) {
     const batch = chunks.slice(i, i + UPSERT_BATCH).map((c) => ({
       document_id: documentId,

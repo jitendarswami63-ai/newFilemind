@@ -6,6 +6,11 @@ import { Button } from '@/components/ui/Button'
 import { BiometricUnlockChallenge } from '@/components/auth/BiometricUnlockChallenge'
 import type { DocumentStatus } from '@/types'
 import { fetchSignedUrlWithCache } from '@/lib/viewer/signed-url-cache'
+import {
+  getIndexingCooldownRequirement,
+  isIndexingLockExpired,
+  shouldAutoResumeIndexing,
+} from '@/lib/ai/indexing-budget'
 
 interface PDFViewerProps {
   documentId: string
@@ -48,6 +53,7 @@ export function PDFViewer({
 
   const [showPendingRetry, setShowPendingRetry] = useState(false)
   const [isStaleLock, setIsStaleLock] = useState(false)
+  const [isEmbeddingStaleLock, setIsEmbeddingStaleLock] = useState(false)
   const [retrying, setRetrying] = useState(false)
   const [retryMessage, setRetryMessage] = useState<string | null>(null)
   const [reindexing, setReindexing] = useState(false)
@@ -199,21 +205,30 @@ export function PDFViewer({
           }).catch(() => {})
         }
 
-        if (data.status === 'completed' && data.embedding_status === 'processing') {
-          const lockExpired =
-            !data.embedding_locked_at ||
-            nowMs - new Date(data.embedding_locked_at).getTime() >= 2 * 60 * 1000
-          const needsRateCooldown = /cooling down|rate limit|65s|tpm/i.test(data.embedding_error || '')
-          const requiredGapMs = needsRateCooldown ? 65_000 : 3_000
-          const cooldownAge = data.updated_at ? nowMs - new Date(data.updated_at).getTime() : requiredGapMs
-          if (lockExpired && cooldownAge >= requiredGapMs && nowMs - lastEmbedResumeAt >= requiredGapMs) {
+        if (data.status === 'completed' && (data.embedding_status === 'pending' || data.embedding_status === 'processing')) {
+          setIsEmbeddingStaleLock(isIndexingLockExpired(data.embedding_locked_at, nowMs))
+          const { requiredGapMs } = getIndexingCooldownRequirement(data.embedding_error)
+          if (
+            shouldAutoResumeIndexing({
+              status: data.status,
+              embeddingStatus: data.embedding_status,
+              embeddingLockedAt: data.embedding_locked_at,
+              embeddingError: data.embedding_error,
+              updatedAt: data.updated_at,
+              nowMs,
+            }) &&
+            nowMs - lastEmbedResumeAt >= requiredGapMs
+          ) {
             lastEmbedResumeAt = nowMs
             fetch(`/api/documents/${documentId}/reindex?resume=true`, { method: 'POST' }).catch(() => {})
           }
+        } else {
+          setIsEmbeddingStaleLock(false)
         }
       } catch {}
     }
 
+    void pollOnce()
     const interval = setInterval(pollOnce, 3000)
 
     return () => {
@@ -267,9 +282,13 @@ export function PDFViewer({
         throw new Error(data.error || 'Failed to reindex document')
       }
 
+      const data = await res.json().catch(() => ({}))
       setEmbeddingStatus('processing')
-      setEmbeddingProgressNote(null)
-      setReindexMessage('Reindexing started...')
+      setIsEmbeddingStaleLock(false)
+      if (!data.inProgress) {
+        setEmbeddingProgressNote(null)
+      }
+      setReindexMessage(data.message || 'Reindexing started...')
     } catch (err: unknown) {
       if (err instanceof Error) {
         setReindexMessage(err.message)
@@ -529,14 +548,31 @@ export function PDFViewer({
         </div>
       )}
 
-      {status === 'completed' && embeddingStatus === 'processing' && (
+      {status === 'completed' && (embeddingStatus === 'pending' || embeddingStatus === 'processing') && (
         <div className="px-5 py-2.5 bg-[#FAF5EC] border-b border-[#E5DED1] flex flex-wrap items-center justify-between gap-3 text-xs text-[#856837]">
           <div className="flex items-center gap-2">
             <Loader2 className="h-3.5 w-3.5 animate-spin text-[#9C7D47] shrink-0" />
             <span>
-              {embeddingProgressNote || 'Generating semantic vector embeddings in rate-limited waves. Keyword Search and Ask AI are already available.'}
+              {embeddingProgressNote || 'Generating semantic vector embeddings in fast background waves. Keyword Search and Ask AI are already available.'}
             </span>
           </div>
+          {(isEmbeddingStaleLock || embeddingStatus === 'pending' || reindexMessage) && (
+            <div className="flex items-center gap-2">
+              {(isEmbeddingStaleLock || embeddingStatus === 'pending') && (
+                <Button
+                  onClick={handleReindex}
+                  disabled={reindexing}
+                  size="sm"
+                  variant="secondary"
+                  className="h-7 text-xs gap-1.5 border-[#E5DED1] text-[#856837] hover:bg-[#F3EFE5] rounded-lg bg-[#FFFCF5]"
+                >
+                  {reindexing ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
+                  <span>Resume Now</span>
+                </Button>
+              )}
+              {reindexMessage && <span className="text-[11px] text-[#856837]">{reindexMessage}</span>}
+            </div>
+          )}
         </div>
       )}
 

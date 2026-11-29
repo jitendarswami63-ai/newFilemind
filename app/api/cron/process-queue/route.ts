@@ -2,6 +2,10 @@ import { NextResponse } from 'next/server'
 import crypto from 'node:crypto'
 import { getServiceRoleClient } from '@/lib/ai/service-role-worker'
 import { indexDocument } from '@/lib/ai/index-document'
+import {
+  STALE_INDEXING_LOCK_MS,
+  getIndexingCooldownRequirement,
+} from '@/lib/ai/indexing-budget'
 import { processUniversalFile } from '@/lib/files/processing-engine'
 
 export const maxDuration = 60
@@ -91,24 +95,25 @@ async function handleCronWorker(request: Request) {
   // Resume up to 1 cooled-down or stale-locked embedding wave if execution budget remains.
   if (Date.now() - startTime < 35_000) {
     try {
-      const fiveSecAgoIso = new Date(Date.now() - 5_000).toISOString()
-      const threeMinutesAgoIso = new Date(Date.now() - 3 * 60 * 1000).toISOString()
+      const threeSecAgoIso = new Date(Date.now() - 3_000).toISOString()
+      const staleLockIso = new Date(Date.now() - STALE_INDEXING_LOCK_MS).toISOString()
 
       const { data: stalledEmbeddings } = await serviceClient
         .from('documents')
-        .select('id, user_id, embedding_locked_at, embedding_error, updated_at')
+        .select('id, user_id, embedding_status, embedding_locked_at, embedding_error, updated_at')
         .eq('status', 'completed')
-        .eq('embedding_status', 'processing')
-        .or(`embedding_locked_at.is.null,embedding_locked_at.lt.${threeMinutesAgoIso}`)
-        .lt('updated_at', fiveSecAgoIso)
+        .in('embedding_status', ['pending', 'processing'])
+        .or(`embedding_locked_at.is.null,embedding_locked_at.lt.${staleLockIso}`)
+        .lt('updated_at', threeSecAgoIso)
         .order('updated_at', { ascending: true })
         .limit(5)
 
       const nowMs = Date.now()
       const targetDoc = (stalledEmbeddings || []).find((row) => {
-        const needsRateCooldown = /cooling down|rate limit|65s|tpm/i.test(row.embedding_error || '')
+        if (row.embedding_status === 'pending') return true
+        const { needsRateCooldown, requiredGapMs } = getIndexingCooldownRequirement(row.embedding_error)
         if (!needsRateCooldown) return true
-        return row.updated_at ? nowMs - new Date(row.updated_at).getTime() >= 65_000 : true
+        return row.updated_at ? nowMs - new Date(row.updated_at).getTime() >= requiredGapMs : true
       })
       if (targetDoc?.id) {
         const waveStartTime = Date.now()

@@ -22,6 +22,7 @@ import {
 import type { StorageProvider } from '@/lib/storage/storage-service'
 import { DocumentAiOutputSchema, validatePageIntegrity, DocumentAiOutput, NormalizedMetadataItem } from './schema'
 import { indexDocument } from './index-document'
+import { computeRemainingIndexingBudgetMs } from './indexing-budget'
 import { optimizePdfBuffer } from '@/lib/storage/optimizer'
 import { sanitizeFilename } from '@/lib/validation/filename'
 import {
@@ -869,12 +870,37 @@ export async function processDocument(
       timeoutTimer = null
     }
 
-    try {
-      await indexDocument(documentId, effectiveApiKey || undefined, {
-        maxWallTimeMs: process.env.VERCEL === '1' ? 25_000 : 120_000,
-      })
-    } catch (idxErr) {
-      console.error(`[DocumentIndex] Indexing failed for doc ${documentId}:`, idxErr)
+    const isVercel = process.env.VERCEL === '1'
+    const remainingIndexingBudgetMs = computeRemainingIndexingBudgetMs(Date.now() - runStartedAt, isVercel)
+
+    if (remainingIndexingBudgetMs > 0) {
+      try {
+        await indexDocument(documentId, effectiveApiKey || undefined, {
+          maxWallTimeMs: remainingIndexingBudgetMs,
+        })
+      } catch (idxErr) {
+        console.error(`[DocumentIndex] Indexing failed for doc ${documentId}:`, idxErr)
+      }
+    } else {
+      console.log(
+        `[DocumentIndex] docId=${documentId} stage=handoff reason=insufficient_remaining_serverless_budget elapsedMs=${Date.now() - runStartedAt}`
+      )
+      try {
+        const adminClient = getServiceRoleClient()
+        await adminClient
+          .from('documents')
+          .update({
+            embedding_status: 'pending',
+            embedding_locked_at: null,
+            embedding_token: null,
+            embedding_error: 'Document extracted cleanly. Queuing background vector indexing...',
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', documentId)
+          .eq('user_id', authoritativeUserId)
+      } catch (handoffErr) {
+        console.warn(`[DocumentIndex] Failed to record clean handoff note for doc ${documentId}:`, handoffErr)
+      }
     }
     return true
   }

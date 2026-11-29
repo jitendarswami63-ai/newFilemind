@@ -81,8 +81,10 @@ export async function POST(
           .update({
             embedding_status: 'pending',
             embedding_token: null,
+            embedding_locked_at: null,
             embedding_attempts: 0,
             embedding_error: null,
+            updated_at: new Date().toISOString(),
           })
           .eq('id', id)
           .eq('user_id', user.id)

@@ -524,7 +524,7 @@ export async function embedChunksConcurrently(
 
   const concurrencyLimit =
     provider === 'nvidia'
-      ? Math.min(3, batchQueue.length)
+      ? Math.min(4, batchQueue.length)
       : batchQueue.length > 8
         ? 1
         : Math.min(MAX_CONCURRENT_EMBEDDINGS, batchQueue.length)

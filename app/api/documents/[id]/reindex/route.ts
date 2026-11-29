@@ -1,6 +1,12 @@
 import { NextRequest, NextResponse, after } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { indexDocument } from '@/lib/ai/index-document'
+import {
+  DEFAULT_VERCEL_INDEXING_WALL_TIME_MS,
+  LOCAL_INDEXING_WALL_TIME_MS,
+  getIndexingCooldownRequirement,
+  isIndexingLockExpired,
+} from '@/lib/ai/indexing-budget'
 import { isSameOrigin } from '@/lib/validation/origin'
 import { verifyVaultAccess } from '@/lib/auth/vault-mfa'
 import { getServerUserEntitlements } from '@/lib/subscription/plan-server'
@@ -58,18 +64,20 @@ export async function POST(
   }
 
   const isResume = request.nextUrl.searchParams.get('resume') === 'true'
+  if (doc.embedding_status === 'processing' && !isIndexingLockExpired(doc.embedding_locked_at)) {
+    return NextResponse.json({
+      success: true,
+      inProgress: true,
+      message: 'Indexing wave is already running.',
+    })
+  }
+
   if (isResume) {
     if (doc.embedding_status === 'completed') {
       return NextResponse.json({ success: true, alreadyCompleted: true })
     }
-    if (doc.embedding_status === 'processing' && doc.embedding_locked_at) {
-      const lockAgeMs = Date.now() - new Date(doc.embedding_locked_at).getTime()
-      if (lockAgeMs < 2 * 60 * 1000) {
-        return NextResponse.json({ success: true, inProgress: true })
-      }
-    }
     if (doc.embedding_status === 'processing' && !doc.embedding_locked_at && doc.updated_at) {
-      const needsRateCooldown = /cooling down|rate limit|65s|tpm/i.test(doc.embedding_error || '')
+      const { needsRateCooldown } = getIndexingCooldownRequirement(doc.embedding_error)
       if (needsRateCooldown) {
         const cooldownElapsed = Date.now() - new Date(doc.updated_at).getTime()
         if (cooldownElapsed < 60_000) {
@@ -103,9 +111,12 @@ export async function POST(
       ? user.app_metadata.byok_gemini_key.trim()
       : undefined
 
+  const waveMaxWallTimeMs =
+    process.env.VERCEL === '1' ? DEFAULT_VERCEL_INDEXING_WALL_TIME_MS : LOCAL_INDEXING_WALL_TIME_MS
+
   after(async () => {
     try {
-      await indexDocument(id, byokApiKey)
+      await indexDocument(id, byokApiKey, { maxWallTimeMs: waveMaxWallTimeMs })
     } catch (err) {
       console.error(`[DocumentIndex] Background reindex error for doc ${id}:`, err)
     }

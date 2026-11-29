@@ -30,6 +30,13 @@ import {
   isVideoDocument,
   isVideoSearchQuery,
 } from '../lib/search/search-fusion.ts'
+import {
+  STALE_INDEXING_LOCK_MS,
+  computeRemainingIndexingBudgetMs,
+  getIndexingCooldownRequirement,
+  isIndexingLockExpired,
+  shouldAutoResumeIndexing,
+} from '../lib/ai/indexing-budget.ts'
 
 console.log('====================================================')
 console.log('🧪 FILEMIND ASK AI ROOT-CAUSE FIXES VERIFICATION')
@@ -361,6 +368,77 @@ test('Scenario 18: Checkpoint hash scoping prevents mixing partial Gemini chunks
   const nvidia8bHash = scopeContentHashToModel(baseHash, 'nvidia/nemotron-3.5-embed-8b')
   assert.equal(nvidia8bHash.length, 64)
   assert.notEqual(nvidia8bHash, nvidiaHash)
+})
+
+test('Scenario 19: Remaining serverless indexing budget skips unsafe inline wave near 60s timeout', () => {
+  // Non-Vercel local execution retains generous wave budget
+  assert.equal(computeRemainingIndexingBudgetMs(45_000, false), 120_000)
+
+  // Fast extraction (5s elapsed on Vercel) leaves 35s capped inline wave budget
+  assert.equal(computeRemainingIndexingBudgetMs(5_000, true), 35_000)
+
+  // Slow extraction (42s elapsed on Vercel) only has 6s before hard stop (<10s min) -> clean handoff (0)
+  assert.equal(computeRemainingIndexingBudgetMs(42_000, true), 0)
+
+  // Moderate extraction (25s elapsed on Vercel) leaves 23s - 4s margin = 19s inline budget
+  assert.equal(computeRemainingIndexingBudgetMs(25_000, true), 19_000)
+})
+
+test('Scenario 20: Stale indexing lock reclamation and auto-resume handle pending and stale-locked docs', () => {
+  const now = Date.UTC(2026, 10, 29, 12, 0, 0)
+  const freshLockIso = new Date(now - 30_000).toISOString()
+  const staleLockIso = new Date(now - STALE_INDEXING_LOCK_MS - 1000).toISOString()
+  const recentUpdateIso = new Date(now - 5_000).toISOString()
+
+  assert.equal(isIndexingLockExpired(freshLockIso, now), false)
+  assert.equal(isIndexingLockExpired(staleLockIso, now), true)
+  assert.equal(isIndexingLockExpired(null, now), true)
+
+  // Unlocked pending doc after Phase 1A handoff resumes immediately
+  assert.equal(
+    shouldAutoResumeIndexing({
+      status: 'completed',
+      embeddingStatus: 'pending',
+      embeddingLockedAt: null,
+      updatedAt: recentUpdateIso,
+      nowMs: now,
+    }),
+    true
+  )
+
+  // Active lock < 75s does not double-trigger
+  assert.equal(
+    shouldAutoResumeIndexing({
+      status: 'completed',
+      embeddingStatus: 'processing',
+      embeddingLockedAt: freshLockIso,
+      updatedAt: freshLockIso,
+      nowMs: now,
+    }),
+    false
+  )
+
+  // Crashed lock >= 75s auto-resumes cleanly
+  assert.equal(
+    shouldAutoResumeIndexing({
+      status: 'completed',
+      embeddingStatus: 'processing',
+      embeddingLockedAt: staleLockIso,
+      updatedAt: staleLockIso,
+      nowMs: now,
+    }),
+    true
+  )
+
+  // NVIDIA wave pause uses 3s fast gap, whereas rate-limit pause uses 65s cooldown
+  assert.deepEqual(getIndexingCooldownRequirement('Time-budgeted wave saved (300/1200 chunks).'), {
+    needsRateCooldown: false,
+    requiredGapMs: 3_000,
+  })
+  assert.deepEqual(getIndexingCooldownRequirement('Paused for Gemini 1-minute rate limit.'), {
+    needsRateCooldown: true,
+    requiredGapMs: 65_000,
+  })
 })
 
 console.log(`\nTest Summary: ${passed} / ${total} passed`)

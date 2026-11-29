@@ -21,10 +21,15 @@ import {
   isQuotaExhaustedError,
 } from './embeddings'
 
+import {
+  DEFAULT_VERCEL_INDEXING_WALL_TIME_MS,
+  LOCAL_INDEXING_WALL_TIME_MS,
+} from './indexing-budget'
+
 const GEMINI_WAVE_TOKEN_BUDGET = 20_000
-const NVIDIA_WAVE_TOKEN_BUDGET = 250_000
+const NVIDIA_WAVE_TOKEN_BUDGET = 2_500_000
 const GEMINI_MICRO_BATCH_CHUNKS = 10
-const NVIDIA_MICRO_BATCH_CHUNKS = 50
+const NVIDIA_MICRO_BATCH_CHUNKS = 100
 const DEFAULT_WAVE_WALL_TIME_MS = 28_000
 
 export async function indexDocument(
@@ -37,8 +42,8 @@ export async function indexDocument(
   const isNvidia = embeddingProvider === 'nvidia'
   const defaultWallTimeMs = isNvidia
     ? process.env.VERCEL === '1'
-      ? 35_000
-      : 120_000
+      ? DEFAULT_VERCEL_INDEXING_WALL_TIME_MS
+      : LOCAL_INDEXING_WALL_TIME_MS
     : DEFAULT_WAVE_WALL_TIME_MS
   const maxWallTimeMs = options?.maxWallTimeMs ?? defaultWallTimeMs
 
@@ -222,7 +227,8 @@ export async function indexDocument(
       lowerErr.includes('embed_content_free_tier_requests')
 
     if (isPerMinuteTokenRateLimitError(err) || (isQuotaExhaustedError(err) && !isDailyLimit)) {
-      const cooldownMsg = `Paused for Gemini 1-minute rate limit (${completedCount}/${totalChunksCount || '?'} chunks saved). Ready to resume after ~65s.`
+      const providerLabel = isNvidia ? 'NVIDIA NIM' : 'Gemini'
+      const cooldownMsg = `Paused for ${providerLabel} 1-minute rate limit (${completedCount}/${totalChunksCount || '?'} chunks saved). Ready to resume after ~65s.`
       await pauseIndexingForCooldown(documentId, authoritativeUserId, token, cooldownMsg)
       console.warn(`[DocumentIndex] docId=${documentId} stage=rate_limit_pause completed=${completedCount}/${totalChunksCount}`)
       return false
