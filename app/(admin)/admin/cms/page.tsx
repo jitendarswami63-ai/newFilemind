@@ -16,10 +16,13 @@ import {
   Loader2,
   ExternalLink,
 } from 'lucide-react'
-import { CMSData, DEFAULT_CMS_DATA } from '@/lib/admin/types'
+import { CMSData, DEFAULT_CMS_DATA, normalizeCMSData } from '@/lib/admin/types'
+import { MaintenanceBanner } from '@/components/layout/MaintenanceBanner'
+import { broadcastSiteConfigPublished } from '@/components/layout/SiteConfigProvider'
 
 export default function AdminCMSPage() {
   const [data, setData] = useState<CMSData>(DEFAULT_CMS_DATA)
+  const [publishedData, setPublishedData] = useState<CMSData>(DEFAULT_CMS_DATA)
   const [hasChanges, setHasChanges] = useState(false)
   const [publishedAt, setPublishedAt] = useState<string | null>(null)
   const [activeTab, setActiveTab] = useState<'hero' | 'announcement' | 'pricing' | 'settings'>('hero')
@@ -31,10 +34,13 @@ export default function AdminCMSPage() {
   const fetchCMS = async () => {
     setIsLoading(true)
     try {
-      const res = await fetch('/api/admin/cms')
+      const res = await fetch('/api/admin/cms', { cache: 'no-store' })
       const json = await res.json()
       if (json && !json.error) {
-        setData(json.draft || DEFAULT_CMS_DATA)
+        const nextDraft = normalizeCMSData(json.draft)
+        const nextPublished = normalizeCMSData(json.published)
+        setData(nextDraft)
+        setPublishedData(nextPublished)
         setHasChanges(Boolean(json.hasUnpublishedChanges))
         setPublishedAt(json.publishedAt)
       }
@@ -53,14 +59,17 @@ export default function AdminCMSPage() {
   }, [])
 
   const handleFieldChange = (section: keyof CMSData, field: string, value: string | boolean) => {
-    setData((prev) => ({
-      ...prev,
-      [section]: {
-        ...prev[section],
-        [field]: value,
-      },
-    }))
-    setHasChanges(true)
+    setData((prev) => {
+      const next: CMSData = {
+        ...prev,
+        [section]: {
+          ...prev[section],
+          [field]: value,
+        },
+      }
+      setHasChanges(JSON.stringify(next) !== JSON.stringify(publishedData))
+      return next
+    })
   }
 
   const handleSaveDraft = async () => {
@@ -101,9 +110,14 @@ export default function AdminCMSPage() {
       })
       const result = await res.json()
       if (res.ok && result.success) {
+        const syncedPublished = normalizeCMSData(result.published ?? data)
+        const syncedDraft = normalizeCMSData(result.draft ?? syncedPublished)
+        setData(syncedDraft)
+        setPublishedData(syncedPublished)
         setStatusMessage({ text: '🎉 Content successfully published to live website!', type: 'success' })
         setPublishedAt(result.publishedAt || new Date().toISOString())
         setHasChanges(false)
+        broadcastSiteConfigPublished()
       } else {
         setStatusMessage({ text: result.error || 'Failed to publish content', type: 'error' })
       }
@@ -532,6 +546,42 @@ export default function AdminCMSPage() {
               </a>
             </div>
 
+            {/* Preview Context Badge (never mistaken for real admin view) */}
+            <div className="flex items-center justify-between gap-2 flex-wrap text-[10px]">
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#FAF5EC] border border-[#E5DED1] font-semibold text-[#777064]">
+                Simulated Visitor View
+              </span>
+              <span
+                data-testid="cms-published-maintenance-status"
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full border font-semibold ${
+                  publishedData.settings.maintenanceMode
+                    ? 'bg-[#B45309]/10 border-[#B45309]/25 text-[#92400E]'
+                    : 'bg-[#10B981]/10 border-[#10B981]/25 text-[#065F46]'
+                }`}
+              >
+                {publishedData.settings.maintenanceMode ? 'Published: Maintenance ON' : 'Published: Normal'}
+              </span>
+            </div>
+
+            {/* Maintenance Mode Banner Preview */}
+            <MaintenanceBanner
+              visible={data.settings.maintenanceMode}
+              message={data.settings.maintenanceMessage}
+              supportEmail={data.settings.supportEmail}
+              variant="preview"
+              statusLabel={
+                publishedData.settings.maintenanceMode
+                  ? 'Live for non-admin visitors'
+                  : 'Draft preview (pending publish)'
+              }
+            />
+
+            {!data.settings.maintenanceMode && publishedData.settings.maintenanceMode && (
+              <div className="p-2 rounded-xl bg-[#FEF8EC] border border-[#DFC78D] text-[10px] font-medium text-[#92400E]">
+                Live visitors still see the Maintenance Banner until you click <strong>Publish Live</strong>.
+              </div>
+            )}
+
             {/* Announcement Banner Preview */}
             {data.announcement.enabled && (
               <div className="p-2.5 rounded-xl bg-[#9C7D47]/15 border border-[#9C7D47]/30 text-center text-[11px] font-medium text-[#292720]">
@@ -569,6 +619,12 @@ export default function AdminCMSPage() {
                 <span>Last Published:</span>
                 <span className="font-semibold text-[#292720]">
                   {publishedAt ? new Date(publishedAt).toLocaleString() : 'Using Default System Copy'}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span>Live Maintenance Mode:</span>
+                <span className={publishedData.settings.maintenanceMode ? 'font-bold text-[#B45309]' : 'font-semibold text-[#10B981]'}>
+                  {publishedData.settings.maintenanceMode ? 'ON (Non-Admin Visitors)' : 'OFF'}
                 </span>
               </div>
               <div className="flex justify-between">

@@ -2,6 +2,8 @@ import type { Metadata, Viewport } from 'next'
 import { Geist, Geist_Mono } from 'next/font/google'
 import Script from 'next/script'
 import './globals.css'
+import { getPublishedSiteConfig, getViewerIsAdminFromServer } from '@/lib/site-config'
+import { SiteConfigProvider } from '@/components/layout/SiteConfigProvider'
 
 const geistSans = Geist({
   variable: '--font-geist-sans',
@@ -99,11 +101,16 @@ const siteDescription =
 const siteImage = `${siteUrl}/filemind-ai-pdf-manager-logo.png`
 const gaMeasurementId = process.env.NEXT_PUBLIC_GA_MEASUREMENT_ID || 'G-FLMND9PDF1'
 
-export default function RootLayout({
+export default async function RootLayout({
   children,
 }: {
   children: React.ReactNode
 }) {
+  const [siteConfig, isAdmin] = await Promise.all([
+    getPublishedSiteConfig(),
+    getViewerIsAdminFromServer(),
+  ])
+
   return (
     <html
       lang="en"
@@ -263,7 +270,9 @@ export default function RootLayout({
         </a>
         <div className="ambient-glow" aria-hidden="true" />
         <div className="relative z-10 flex min-h-full flex-col flex-1">
-          {children}
+          <SiteConfigProvider initialConfig={siteConfig} initialIsAdmin={isAdmin}>
+            {children}
+          </SiteConfigProvider>
         </div>
       </body>
     </html>

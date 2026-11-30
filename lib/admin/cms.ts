@@ -1,7 +1,7 @@
 import 'server-only'
 import { getAdminClient } from './data'
 import { logAdminAction } from './audit'
-import { CMSData, DEFAULT_CMS_DATA } from './types'
+import { CMSData, DEFAULT_CMS_DATA, normalizeCMSData } from './types'
 
 export { type CMSData, DEFAULT_CMS_DATA }
 
@@ -25,7 +25,7 @@ export async function getPublishedCMSSection(sectionId = 'global'): Promise<{
     }
 
     return {
-      published: { ...DEFAULT_CMS_DATA, ...(data.published_content || {}) },
+      published: normalizeCMSData(data.published_content),
       publishedAt: data.published_at || null,
     }
   } catch {
@@ -61,8 +61,8 @@ export async function getCMSSection(sectionId = 'global'): Promise<{
       }
     }
 
-    const draft = { ...DEFAULT_CMS_DATA, ...(data.draft_content || {}) }
-    const published = { ...DEFAULT_CMS_DATA, ...(data.published_content || {}) }
+    const draft = normalizeCMSData(data.draft_content)
+    const published = normalizeCMSData(data.published_content)
     const hasUnpublishedChanges = JSON.stringify(draft) !== JSON.stringify(published)
 
     return {
@@ -99,12 +99,13 @@ export async function saveCMSDraft(
     throw new Error("Database table 'website_content' does not exist yet. Please run migration 10 in your Supabase SQL Editor.")
   }
 
-  const publishedContent = existing?.published_content || DEFAULT_CMS_DATA
+  const normalizedDraft = normalizeCMSData(draft)
+  const publishedContent = normalizeCMSData(existing?.published_content)
 
   const { error } = await supabase.from('website_content').upsert(
     {
       id: sectionId,
-      draft_content: draft,
+      draft_content: normalizedDraft,
       published_content: publishedContent,
       updated_by: adminUser.email,
       updated_at: new Date().toISOString(),
@@ -164,11 +165,13 @@ export async function publishCMSContent(
     contentToPublish = existing.draft_content
   }
 
+  const normalizedToPublish = normalizeCMSData(contentToPublish)
+
   const { error } = await supabase.from('website_content').upsert(
     {
       id: sectionId,
-      draft_content: contentToPublish,
-      published_content: contentToPublish,
+      draft_content: normalizedToPublish,
+      published_content: normalizedToPublish,
       published_at: now,
       updated_by: adminUser.email,
       updated_at: now,
@@ -192,7 +195,7 @@ export async function publishCMSContent(
     details: { sectionId, publishedAt: now },
   })
 
-  return { success: true, publishedAt: now }
+  return { success: true, publishedAt: now, published: normalizedToPublish }
 }
 
 export async function discardCMSDraft(

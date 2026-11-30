@@ -48,7 +48,7 @@ export function Sidebar({ user }: { user: { email?: string; app_metadata?: Recor
 
   return (
     <aside
-      className={`hidden md:flex h-screen flex-col border-r border-[#2E3036] bg-[#1B1D21] fixed top-0 left-0 z-30 select-none transition-all duration-300 ease-in-out ${
+      className={`hidden md:flex sticky top-0 h-screen flex-shrink-0 flex-col border-r border-[#2E3036] bg-[#1B1D21] z-30 select-none transition-all duration-300 ease-in-out ${
         isCollapsed ? 'w-20' : 'w-64'
       }`}
     >

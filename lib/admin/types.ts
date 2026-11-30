@@ -1,75 +1,19 @@
-import { PlanTier } from '@/lib/subscription/plans'
-
-export interface HeroContent {
-  badge: string
-  headline: string
-  highlightText: string
-  subheadline: string
-  primaryCtaText: string
-  secondaryCtaText: string
-}
-
-export interface AnnouncementContent {
-  enabled: boolean
-  text: string
-  linkText: string
-  linkUrl: string
-  variant: 'gold' | 'emerald' | 'amber'
-}
-
-export interface PricingCopyContent {
-  freeSubheading: string
-  proSubheading: string
-  eliteSubheading: string
-  proBadge: string
-  eliteBadge: string
-}
-
-export interface SettingsContent {
-  maintenanceMode: boolean
-  allowNewSignups: boolean
-  supportEmail: string
-  contactNotice: string
-}
-
-export interface CMSData {
-  hero: HeroContent
-  announcement: AnnouncementContent
-  pricing: PricingCopyContent
-  settings: SettingsContent
-}
-
-export const DEFAULT_CMS_DATA: CMSData = {
-  hero: {
-    badge: 'Dual-Engine Document Intelligence Platform',
-    headline: 'Your Documents.',
-    highlightText: 'Understood with AI.',
-    subheadline:
-      'Organize hundreds of complex PDFs, search meaning with semantic vectors, extract structured metadata, and verify facts with grounded page-level citations.',
-    primaryCtaText: 'Start Free Forever',
-    secondaryCtaText: 'View Pricing & Plans',
-  },
-  announcement: {
-    enabled: false,
-    text: '🚀 Welcome to FileMind 2.0: Dual-Engine Vector Search & Biometric Encryption are now live!',
-    linkText: 'Learn More',
-    linkUrl: '/about',
-    variant: 'gold',
-  },
-  pricing: {
-    freeSubheading: 'Essential PDF management & private cloud storage for individuals.',
-    proSubheading: 'For legal, finance, and technical researchers needing AI extraction.',
-    eliteSubheading: 'High-volume workflows, 10 GB storage, and hardware biometric vault.',
-    proBadge: 'RECOMMENDED',
-    eliteBadge: 'ADVANCED POWER',
-  },
-  settings: {
-    maintenanceMode: false,
-    allowNewSignups: true,
-    supportEmail: 'contact@filemindhub.xyz',
-    contactNotice: 'Our technical support team typically responds within 2-4 business hours.',
-  },
-}
+import type { PlanTier } from '../subscription/plans.ts'
+export {
+  type HeroContent,
+  type AnnouncementContent,
+  type PricingCopyContent,
+  type SettingsContent,
+  type CMSData,
+  type PublicSiteConfig,
+  DEFAULT_MAINTENANCE_MESSAGE,
+  DEFAULT_CMS_DATA,
+  DEFAULT_PUBLIC_SITE_CONFIG,
+  normalizeCMSData,
+  sanitizePublicSiteConfig,
+  isAdminRoutePath,
+  shouldDisplayMaintenanceBanner,
+} from '../site-config-shared.ts'
 
 export interface AdminUserListItem {
   id: string

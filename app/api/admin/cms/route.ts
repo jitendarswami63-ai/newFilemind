@@ -8,6 +8,7 @@ import {
   discardCMSDraft,
   CMSData,
 } from '@/lib/admin/cms'
+import { invalidateSiteConfigCache } from '@/lib/site-config'
 
 export const dynamic = 'force-dynamic'
 
@@ -58,10 +59,15 @@ export async function POST(req: Request) {
         'global',
         draft as CMSData | undefined
       )
+      invalidateSiteConfigCache()
+      const fresh = await getCMSSection('global')
       return NextResponse.json({
         success: true,
         message: 'Content published to live website',
         publishedAt: result.publishedAt,
+        draft: fresh.draft,
+        published: fresh.published,
+        hasUnpublishedChanges: fresh.hasUnpublishedChanges,
       })
     }
 
@@ -70,7 +76,15 @@ export async function POST(req: Request) {
         id: auth.admin.user.id,
         email: auth.admin.email,
       })
-      return NextResponse.json({ success: true, message: 'Draft reverted to published state' })
+      const fresh = await getCMSSection('global')
+      return NextResponse.json({
+        success: true,
+        message: 'Draft reverted to published state',
+        draft: fresh.draft,
+        published: fresh.published,
+        publishedAt: fresh.publishedAt,
+        hasUnpublishedChanges: fresh.hasUnpublishedChanges,
+      })
     }
 
     return NextResponse.json({ error: 'Invalid CMS action' }, { status: 400 })
