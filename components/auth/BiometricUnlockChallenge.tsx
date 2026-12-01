@@ -16,6 +16,7 @@ import {
   ExternalLink,
 } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
+import { TOTP_CODE_LENGTH, sanitizeNumericOtp } from '@/lib/auth/otp'
 
 interface BiometricUnlockChallengeProps {
   documentId: string
@@ -290,10 +291,13 @@ export function BiometricUnlockChallenge({
                     </label>
                     <input
                       type="text"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
                       placeholder="e.g. 123456"
-                      maxLength={6}
                       value={fallbackTotp}
-                      onChange={(e: React.ChangeEvent<HTMLInputElement>) => setFallbackTotp(e.target.value)}
+                      onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
+                        setFallbackTotp(sanitizeNumericOtp(e.target.value, TOTP_CODE_LENGTH))
+                      }
                       className="w-full px-3 py-1.5 rounded-xl border border-[#E5DED1] bg-[#FFFCF5] text-xs h-9 font-mono tracking-widest text-[#292720] focus:outline-none focus:ring-1 focus:ring-[#9C7D47]"
                     />
                   </div>

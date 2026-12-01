@@ -9,6 +9,17 @@ import { Loader2, AlertCircle, CheckCircle2, Mail, ArrowLeft, KeyRound } from 'l
 import Link from 'next/link'
 import Image from 'next/image'
 import { GoogleSignInButton } from './GoogleSignInButton'
+import {
+  EMAIL_OTP_MAX_LENGTH,
+  extractCooldownSeconds,
+  formatOtpErrorMessage,
+  isValidEmailOtp,
+  normalizeEmailAddress,
+  sanitizeNumericOtp,
+  verifyEmailVerificationOtp,
+} from '@/lib/auth/otp'
+
+const PENDING_SIGNUP_EMAIL_KEY = 'filemind_pending_signup_email'
 
 export function SignupForm() {
   const [fullName, setFullName] = useState('')
@@ -23,6 +34,8 @@ export function SignupForm() {
   const [verifyingOtp, setVerifyingOtp] = useState(false)
   const [resending, setResending] = useState(false)
   const [resendSuccess, setResendSuccess] = useState<string | null>(null)
+  const [resendCooldown, setResendCooldown] = useState(0)
+  const [showAlreadyExistsVerify, setShowAlreadyExistsVerify] = useState(false)
 
   const router = useRouter()
   const searchParams = useSearchParams()
@@ -56,10 +69,35 @@ export function SignupForm() {
     }
   }, [nextParam])
 
+  React.useEffect(() => {
+    const timer = setTimeout(() => {
+      try {
+        const savedEmail = sessionStorage.getItem(PENDING_SIGNUP_EMAIL_KEY)
+        if (savedEmail && savedEmail.includes('@')) {
+          setEmail(savedEmail)
+          setPendingVerification(true)
+        }
+      } catch {}
+    }, 0)
+    return () => clearTimeout(timer)
+  }, [])
+
+  React.useEffect(() => {
+    if (resendCooldown <= 0) return
+    const timer = setInterval(() => {
+      setResendCooldown((prev) => (prev <= 1 ? 0 : prev - 1))
+    }, 1000)
+    return () => clearInterval(timer)
+  }, [resendCooldown])
+
   const handleSignup = async (e: React.FormEvent) => {
     e.preventDefault()
     setLoading(true)
     setError(null)
+    setShowAlreadyExistsVerify(false)
+
+    const cleanEmail = normalizeEmailAddress(email)
+    setEmail(cleanEmail)
 
     if (password !== confirmPassword) {
       setError('Passwords do not match.')
@@ -79,11 +117,11 @@ export function SignupForm() {
     }
 
     const { data, error: signUpError } = await supabase.auth.signUp({
-      email,
+      email: cleanEmail,
       password,
       options: {
         data: {
-          full_name: fullName,
+          full_name: fullName.trim(),
         },
         emailRedirectTo: callbackUrl.toString(),
       },
@@ -91,64 +129,89 @@ export function SignupForm() {
 
     if (signUpError) {
       if (signUpError.message.toLowerCase().includes('already registered')) {
-        setError('An account with this email already exists. Please sign in instead.')
+        setError('An account with this email already exists. Please sign in or enter your verification code if unconfirmed.')
+        setShowAlreadyExistsVerify(true)
       } else {
-        setError(signUpError.message)
+        setError(formatOtpErrorMessage(signUpError, 'email_otp'))
       }
       setLoading(false)
       return
     }
 
     if (data?.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
-      setError('An account with this email already exists. Please go to the login page to sign in.')
+      setError('An account with this email already exists. If you still need to confirm your email, verify using your email code below or sign in.')
+      setShowAlreadyExistsVerify(true)
       setLoading(false)
       return
     }
 
     if (!data.session) {
+      try {
+        sessionStorage.setItem(PENDING_SIGNUP_EMAIL_KEY, cleanEmail)
+      } catch {}
+      setOtpCode('')
+      setResendCooldown(60)
       setPendingVerification(true)
       setLoading(false)
       return
     }
 
+    try {
+      sessionStorage.removeItem(PENDING_SIGNUP_EMAIL_KEY)
+    } catch {}
     router.push(destination)
     router.refresh()
   }
 
   const handleVerifyOtp = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!otpCode.trim()) {
-      setError('Please enter the 6-digit verification code sent to your email.')
+    const cleanOtp = sanitizeNumericOtp(otpCode, EMAIL_OTP_MAX_LENGTH)
+    if (!isValidEmailOtp(cleanOtp)) {
+      setError('Please enter the 6 to 8-digit verification code sent to your email.')
       return
     }
 
     setVerifyingOtp(true)
     setError(null)
+    setResendSuccess(null)
 
     try {
-      const { data, error: verifyError } = await supabase.auth.verifyOtp({
+      const outcome = await verifyEmailVerificationOtp(supabase, {
         email,
-        token: otpCode.trim(),
-        type: 'signup',
+        token: cleanOtp,
       })
 
-      if (verifyError) {
-        throw verifyError
+      if (!outcome.verified) {
+        setError(outcome.error || 'Invalid or expired verification code.')
+        return
       }
 
-      if (data.session) {
+      try {
+        sessionStorage.removeItem(PENDING_SIGNUP_EMAIL_KEY)
+      } catch {}
+
+      if (outcome.session) {
+        await supabase.auth.refreshSession().catch(() => {})
         router.push(destination)
         router.refresh()
       } else {
         router.push(nextParam ? `/login?message=verified&next=${encodeURIComponent(nextParam)}` : '/login?message=verified')
       }
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Invalid or expired verification code. Please try again.')
+      setError(formatOtpErrorMessage(err, 'email_otp'))
+    } finally {
       setVerifyingOtp(false)
     }
   }
 
   const handleResendOtp = async () => {
+    if (resendCooldown > 0) return
+    const cleanEmail = normalizeEmailAddress(email)
+    if (!cleanEmail) {
+      setError('Please enter your email address first.')
+      return
+    }
+
     setResending(true)
     setError(null)
     setResendSuccess(null)
@@ -161,7 +224,7 @@ export function SignupForm() {
 
       const { error: resendError } = await supabase.auth.resend({
         type: 'signup',
-        email,
+        email: cleanEmail,
         options: {
           emailRedirectTo: callbackUrl.toString(),
         },
@@ -171,9 +234,14 @@ export function SignupForm() {
         throw resendError
       }
 
-      setResendSuccess(`A fresh verification code has been sent to ${email}.`)
+      setOtpCode('')
+      setResendCooldown(60)
+      setResendSuccess(`A fresh verification code has been sent to ${cleanEmail}.`)
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : 'Failed to resend verification code.')
+      const msg = err instanceof Error ? err.message : ''
+      const secs = extractCooldownSeconds(msg)
+      if (secs) setResendCooldown(secs)
+      setError(formatOtpErrorMessage(err, 'email_otp'))
     } finally {
       setResending(false)
     }
@@ -190,7 +258,7 @@ export function SignupForm() {
             Verify Your Email
           </CardTitle>
           <CardDescription className="text-[#777064] text-xs sm:text-sm font-normal max-w-sm mx-auto mt-1">
-            We sent a 6-digit verification code and confirmation link to{' '}
+            We sent a verification code (6–8 digits) and confirmation link to{' '}
             <span className="text-[#9C7D47] font-semibold">{email}</span>.
           </CardDescription>
         </CardHeader>
@@ -199,24 +267,28 @@ export function SignupForm() {
           <CardContent className="space-y-4">
             <div className="space-y-2">
               <label htmlFor="otpCode" className="text-xs font-semibold uppercase tracking-wider text-[#777064]">
-                6-Digit Verification Code
+                Email Verification Code
               </label>
               <div className="relative">
                 <KeyRound className="absolute left-3.5 top-1/2 -translate-y-1/2 h-5 w-5 text-[#777064]" />
                 <input
                   id="otpCode"
                   type="text"
-                  maxLength={6}
-                  placeholder="123456"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  placeholder="Enter code"
                   required
                   autoFocus
-                  className="flex h-14 w-full rounded-xl border border-[#E5DED1] bg-[#FFFCF5] pl-11 pr-4 py-2 text-center text-2xl font-mono font-bold tracking-[0.4em] text-[#292720] placeholder:text-[#DDD5C7] focus:outline-none focus:border-[#9C7D47] focus:ring-2 focus:ring-[#C5A878]/25 transition-all shadow-2xs"
+                  className="flex h-14 w-full rounded-xl border border-[#E5DED1] bg-[#FFFCF5] pl-11 pr-4 py-2 text-center text-xl sm:text-2xl font-mono font-bold tracking-[0.28em] text-[#292720] placeholder:text-[#DDD5C7] placeholder:tracking-normal focus:outline-none focus:border-[#9C7D47] focus:ring-2 focus:ring-[#C5A878]/25 transition-all shadow-2xs"
                   value={otpCode}
-                  onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, ''))}
+                  onChange={(e) => {
+                    setOtpCode(sanitizeNumericOtp(e.target.value, EMAIL_OTP_MAX_LENGTH))
+                    if (error) setError(null)
+                  }}
                 />
               </div>
               <p className="text-xs text-[#777064] text-center font-medium">
-                You can also simply click the verification link sent to your email.
+                Enter all digits from your email, or simply click the confirmation link sent to your inbox.
               </p>
             </div>
 
@@ -239,7 +311,7 @@ export function SignupForm() {
             <Button
               className="w-full h-11 text-sm font-semibold shadow-xs bg-[#9C7D47] hover:bg-[#856837] text-[#FFFCF5]"
               type="submit"
-              disabled={verifyingOtp || otpCode.length < 6}
+              disabled={verifyingOtp || !isValidEmailOtp(otpCode)}
             >
               {verifyingOtp ? (
                 <>
@@ -255,7 +327,12 @@ export function SignupForm() {
               <button
                 type="button"
                 onClick={() => {
+                  try {
+                    sessionStorage.removeItem(PENDING_SIGNUP_EMAIL_KEY)
+                  } catch {}
                   setPendingVerification(false)
+                  setOtpCode('')
+                  setResendSuccess(null)
                   setError(null)
                 }}
                 className="flex items-center gap-1.5 hover:text-[#292720] transition-colors cursor-pointer"
@@ -267,10 +344,10 @@ export function SignupForm() {
               <button
                 type="button"
                 onClick={handleResendOtp}
-                disabled={resending}
-                className="text-[#9C7D47] hover:underline font-semibold transition-colors cursor-pointer"
+                disabled={resending || resendCooldown > 0}
+                className="text-[#9C7D47] hover:underline font-semibold transition-colors cursor-pointer disabled:opacity-60 disabled:no-underline"
               >
-                {resending ? 'Sending...' : 'Resend code'}
+                {resending ? 'Sending...' : resendCooldown > 0 ? `Resend in ${resendCooldown}s` : 'Resend code'}
               </button>
             </div>
           </CardFooter>
@@ -384,9 +461,26 @@ export function SignupForm() {
           </div>
 
           {error && (
-            <div className="flex items-center gap-2 p-3.5 rounded-xl bg-[#FDF2F2] border border-[#F8D7DA] text-[#B91C1C] text-xs">
-              <AlertCircle className="h-4 w-4 flex-shrink-0" />
-              <span>{error}</span>
+            <div className="flex flex-col gap-2 p-3.5 rounded-xl bg-[#FDF2F2] border border-[#F8D7DA] text-[#B91C1C] text-xs">
+              <div className="flex items-center gap-2">
+                <AlertCircle className="h-4 w-4 flex-shrink-0" />
+                <span>{error}</span>
+              </div>
+              {showAlreadyExistsVerify && email.includes('@') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const clean = normalizeEmailAddress(email)
+                    setEmail(clean)
+                    setOtpCode('')
+                    setError(null)
+                    setPendingVerification(true)
+                  }}
+                  className="self-start text-xs font-semibold text-[#9C7D47] hover:underline cursor-pointer"
+                >
+                  Enter email verification code instead →
+                </button>
+              )}
             </div>
           )}
         </CardContent>

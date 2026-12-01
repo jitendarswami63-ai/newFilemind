@@ -3,6 +3,7 @@ import { createClient } from '@/lib/supabase/server'
 import { isSameOrigin } from '@/lib/validation/origin'
 import { verifyVaultAccess } from '@/lib/auth/vault-mfa'
 import { createBiometricLease, getServiceRoleClient } from '@/lib/auth/webauthn'
+import { sanitizeNumericOtp, TOTP_CODE_LENGTH } from '@/lib/auth/otp'
 
 export const dynamic = 'force-dynamic'
 
@@ -31,7 +32,7 @@ export async function POST(
   try {
     const body = await request.json()
     if (typeof body.password === 'string') password = body.password.trim()
-    if (typeof body.totpCode === 'string') totpCode = body.totpCode.trim()
+    if (typeof body.totpCode === 'string') totpCode = sanitizeNumericOtp(body.totpCode, TOTP_CODE_LENGTH)
   } catch {}
 
   const supabaseAdmin = getServiceRoleClient()

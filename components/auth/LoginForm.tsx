@@ -5,26 +5,55 @@ import { useRouter, useSearchParams } from 'next/navigation'
 import { createClient } from '@/lib/supabase/client'
 import { Button } from '@/components/ui/Button'
 import { Card, CardHeader, CardTitle, CardDescription, CardContent, CardFooter } from '@/components/ui/Card'
-import { Loader2, AlertCircle, CheckCircle2, Mail, Lock, ArrowLeft } from 'lucide-react'
+import { Loader2, AlertCircle, CheckCircle2, Mail, Lock, ArrowLeft, KeyRound } from 'lucide-react'
 import Link from 'next/link'
 import Image from 'next/image'
 import { GoogleSignInButton } from './GoogleSignInButton'
+import {
+  EMAIL_OTP_MAX_LENGTH,
+  TOTP_CODE_LENGTH,
+  extractCooldownSeconds,
+  formatOtpErrorMessage,
+  isValidEmailOtp,
+  isValidTotpCode,
+  normalizeEmailAddress,
+  sanitizeNumericOtp,
+  verifyEmailVerificationOtp,
+} from '@/lib/auth/otp'
 
 export function LoginForm() {
-  const [email, setEmail] = useState('')
-  const [password, setPassword] = useState('')
-  const [step, setStep] = useState<'credentials' | 'mfa'>('credentials')
-  const [mfaFactorId, setMfaFactorId] = useState<string | null>(null)
-  const [mfaCode, setMfaCode] = useState('')
-  const [error, setError] = useState<string | null>(null)
-  const [loading, setLoading] = useState(false)
-  const [showResend, setShowResend] = useState(false)
-  const [resending, setResending] = useState(false)
-  const [resendSuccess, setResendSuccess] = useState<string | null>(null)
-  const mfaInputRef = useRef<HTMLInputElement>(null)
   const router = useRouter()
   const searchParams = useSearchParams()
   const supabase = createClient()
+
+  const initialEmailParam = searchParams.get('email') || ''
+  const verifyParam = searchParams.get('verify')
+  const errorParam = searchParams.get('error')
+  const messageParam = searchParams.get('message')
+
+  const [email, setEmail] = useState(initialEmailParam)
+  const [password, setPassword] = useState('')
+  const [step, setStep] = useState<'credentials' | 'mfa' | 'verify_email'>(() =>
+    verifyParam === '1' && initialEmailParam ? 'verify_email' : 'credentials'
+  )
+  const [mfaFactorId, setMfaFactorId] = useState<string | null>(null)
+  const [mfaCode, setMfaCode] = useState('')
+  const [emailOtpCode, setEmailOtpCode] = useState('')
+  const [verifyingEmailOtp, setVerifyingEmailOtp] = useState(false)
+  const [error, setError] = useState<string | null>(() => {
+    if (errorParam === 'verification_link_failed' || errorParam === 'auth_callback_failed') {
+      return 'Verification link was invalid or expired. Sign in, resend verification email, or enter your email verification code.'
+    }
+    return null
+  })
+  const [loading, setLoading] = useState(false)
+  const [showResend, setShowResend] = useState(false)
+  const [resending, setResending] = useState(false)
+  const [resendCooldown, setResendCooldown] = useState(0)
+  const [resendSuccess, setResendSuccess] = useState<string | null>(() =>
+    messageParam === 'verified' ? 'Your email is verified! Please sign in to continue.' : null
+  )
+  const mfaInputRef = useRef<HTMLInputElement>(null)
 
   const nextParam = searchParams.get('next')
   const [destination, setDestination] = useState<string>(() => {
@@ -54,6 +83,14 @@ export function LoginForm() {
     }
   }, [nextParam])
 
+  React.useEffect(() => {
+    if (resendCooldown <= 0) return
+    const timer = setInterval(() => {
+      setResendCooldown((prev) => (prev <= 1 ? 0 : prev - 1))
+    }, 1000)
+    return () => clearInterval(timer)
+  }, [resendCooldown])
+
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault()
     setLoading(true)
@@ -61,8 +98,11 @@ export function LoginForm() {
     setShowResend(false)
     setResendSuccess(null)
 
+    const cleanEmail = normalizeEmailAddress(email)
+    setEmail(cleanEmail)
+
     const { data, error: signInError } = await supabase.auth.signInWithPassword({
-      email,
+      email: cleanEmail,
       password,
     })
 
@@ -107,8 +147,8 @@ export function LoginForm() {
   const handleMfaVerify = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!mfaFactorId) return
-    const cleanCode = mfaCode.trim().replace(/\s+/g, '')
-    if (cleanCode.length !== 6 || !/^\d{6}$/.test(cleanCode)) {
+    const cleanCode = sanitizeNumericOtp(mfaCode, TOTP_CODE_LENGTH)
+    if (!isValidTotpCode(cleanCode)) {
       setError('Please enter the 6-digit verification code from Google Authenticator.')
       return
     }
@@ -117,65 +157,95 @@ export function LoginForm() {
     setError(null)
 
     try {
-      let verifySuccess = false
       const { error: cvErr } = await supabase.auth.mfa.challengeAndVerify({
         factorId: mfaFactorId,
         code: cleanCode,
       })
 
-      if (!cvErr) {
-        verifySuccess = true
-      } else {
-        const { data: challengeData, error: challengeErr } = await supabase.auth.mfa.challenge({
-          factorId: mfaFactorId,
-        })
-        if (challengeErr) throw challengeErr
-
-        const { error: verifyErr } = await supabase.auth.mfa.verify({
-          factorId: mfaFactorId,
-          challengeId: challengeData.id,
-          code: cleanCode,
-        })
-        if (verifyErr) throw verifyErr
-        verifySuccess = true
+      if (cvErr) {
+        throw cvErr
       }
 
-      if (verifySuccess) {
-        await supabase.auth.refreshSession()
-        await fetch('/api/auth/mfa/unlock', { method: 'POST' }).catch(() => {})
-        router.push(destination)
-        router.refresh()
-      }
+      await supabase.auth.refreshSession()
+      await fetch('/api/auth/mfa/unlock', { method: 'POST' }).catch(() => {})
+      router.push(destination)
+      router.refresh()
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err)
-      if (msg.toLowerCase().includes('invalid totp') || msg.toLowerCase().includes('invalid code') || msg.toLowerCase().includes('invalid')) {
-        setError('Invalid TOTP code. Please make sure your device clock is set to "Automatic" and try again.')
-      } else {
-        setError(msg)
-      }
+      setError(formatOtpErrorMessage(err, 'totp'))
     } finally {
       setLoading(false)
     }
   }
 
+  const handleVerifyEmailOtp = async (e: React.FormEvent) => {
+    e.preventDefault()
+    const cleanOtp = sanitizeNumericOtp(emailOtpCode, EMAIL_OTP_MAX_LENGTH)
+    if (!isValidEmailOtp(cleanOtp)) {
+      setError('Please enter the 6 to 8-digit verification code sent to your email.')
+      return
+    }
+
+    setVerifyingEmailOtp(true)
+    setError(null)
+    setResendSuccess(null)
+
+    try {
+      const outcome = await verifyEmailVerificationOtp(supabase, {
+        email,
+        token: cleanOtp,
+      })
+
+      if (!outcome.verified) {
+        setError(outcome.error || 'Invalid or expired verification code.')
+        return
+      }
+
+      if (outcome.session) {
+        await supabase.auth.refreshSession().catch(() => {})
+        router.push(destination)
+        router.refresh()
+      } else {
+        setStep('credentials')
+        setEmailOtpCode('')
+        setShowResend(false)
+        setResendSuccess('Email verified successfully! Please sign in to continue.')
+      }
+    } catch (err: unknown) {
+      setError(formatOtpErrorMessage(err, 'email_otp'))
+    } finally {
+      setVerifyingEmailOtp(false)
+    }
+  }
+
   const handleResendConfirmation = async () => {
-    if (!email) return
+    if (!email || resendCooldown > 0) return
+    const cleanEmail = normalizeEmailAddress(email)
+    setEmail(cleanEmail)
     setResending(true)
     setError(null)
     setResendSuccess(null)
 
+    const callbackUrl = new URL(`${window.location.origin}/auth/callback`)
+    if (destination !== '/') {
+      callbackUrl.searchParams.set('next', destination)
+    }
+
     const { error: resendError } = await supabase.auth.resend({
       type: 'signup',
-      email,
+      email: cleanEmail,
       options: {
-        emailRedirectTo: `${window.location.origin}/auth/callback`,
+        emailRedirectTo: callbackUrl.toString(),
       },
     })
 
     if (resendError) {
-      setError(resendError.message)
+      const secs = extractCooldownSeconds(resendError.message)
+      if (secs) setResendCooldown(secs)
+      setError(formatOtpErrorMessage(resendError, 'email_otp'))
     } else {
-      setResendSuccess('Verification email resent successfully. Please check your inbox.')
+      setResendCooldown(60)
+      setResendSuccess(`Verification code & confirmation link sent to ${cleanEmail}.`)
+      setStep('verify_email')
     }
     setResending(false)
   }
@@ -183,8 +253,110 @@ export function LoginForm() {
   const handleBackToCredentials = async () => {
     setStep('credentials')
     setMfaCode('')
+    setEmailOtpCode('')
     setError(null)
     await supabase.auth.signOut().catch(() => {})
+  }
+
+  if (step === 'verify_email') {
+    return (
+      <Card className="relative overflow-hidden w-full border-[#E5DED1] shadow-sm bg-[#FFFCF5] rounded-2xl">
+        <CardHeader className="text-center pb-3 pt-6">
+          <div className="mx-auto h-12 w-12 rounded-2xl bg-[#FAF5EC] border border-[#E5DED1] flex items-center justify-center mb-3 text-[#9C7D47] shadow-2xs">
+            <KeyRound className="h-6 w-6" />
+          </div>
+          <CardTitle className="text-xl sm:text-2xl font-bold tracking-tight text-[#292720]">
+            Verify Your Email
+          </CardTitle>
+          <CardDescription className="text-xs sm:text-sm text-[#777064] font-normal mt-1 max-w-xs mx-auto">
+            Enter the verification code (6–8 digits) sent to{' '}
+            <span className="text-[#9C7D47] font-semibold">{email}</span>.
+          </CardDescription>
+        </CardHeader>
+
+        <form onSubmit={handleVerifyEmailOtp}>
+          <CardContent className="space-y-4 pt-1">
+            <div className="space-y-1.5">
+              <label htmlFor="login-email-otp" className="text-xs font-semibold uppercase tracking-wider text-[#777064]">
+                Email Verification Code
+              </label>
+              <input
+                id="login-email-otp"
+                type="text"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                placeholder="Enter code"
+                autoFocus
+                required
+                className="w-full text-center tracking-[0.28em] font-mono text-xl sm:text-2xl py-2.5 px-3 rounded-xl border border-[#E5DED1] bg-[#FFFCF5] text-[#292720] placeholder:text-[#DDD5C7] placeholder:tracking-normal focus:outline-none focus:border-[#9C7D47] focus:ring-2 focus:ring-[#C5A878]/25 transition-all shadow-2xs"
+                value={emailOtpCode}
+                onChange={(e) => {
+                  setEmailOtpCode(sanitizeNumericOtp(e.target.value, EMAIL_OTP_MAX_LENGTH))
+                  if (error) setError(null)
+                }}
+                disabled={verifyingEmailOtp}
+              />
+            </div>
+
+            {error && (
+              <div className="flex items-center gap-2 p-3.5 rounded-xl bg-[#FDF2F2] border border-[#F8D7DA] text-[#B91C1C] text-xs">
+                <AlertCircle className="h-4 w-4 flex-shrink-0" />
+                <span>{error}</span>
+              </div>
+            )}
+
+            {resendSuccess && (
+              <div className="flex items-center gap-2 p-3.5 rounded-xl bg-[#EBF7EE] border border-[#C3E6CB] text-[#1E7E34] text-xs shadow-2xs">
+                <CheckCircle2 className="h-4 w-4 flex-shrink-0 text-[#1E7E34]" />
+                <span>{resendSuccess}</span>
+              </div>
+            )}
+          </CardContent>
+
+          <CardFooter className="flex flex-col gap-3 pt-2 pb-6">
+            <Button
+              className="w-full h-11 text-sm font-semibold shadow-xs bg-[#9C7D47] hover:bg-[#856837] text-[#FFFCF5]"
+              type="submit"
+              disabled={verifyingEmailOtp || !isValidEmailOtp(emailOtpCode)}
+            >
+              {verifyingEmailOtp ? (
+                <>
+                  <Loader2 className="h-4 w-4 animate-spin mr-2" />
+                  Verifying...
+                </>
+              ) : (
+                'Verify Email & Sign In'
+              )}
+            </Button>
+
+            <div className="flex items-center justify-between w-full text-xs text-[#777064] pt-2 border-t border-[#E5DED1]">
+              <button
+                type="button"
+                onClick={() => {
+                  setStep('credentials')
+                  setEmailOtpCode('')
+                  setError(null)
+                }}
+                disabled={verifyingEmailOtp}
+                className="inline-flex items-center gap-1.5 hover:text-[#292720] transition-colors cursor-pointer"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                <span>Back to sign in</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleResendConfirmation}
+                disabled={resending || resendCooldown > 0}
+                className="text-[#9C7D47] hover:underline font-semibold cursor-pointer disabled:opacity-60 disabled:no-underline"
+              >
+                {resending ? 'Sending...' : resendCooldown > 0 ? `Resend in ${resendCooldown}s` : 'Resend code'}
+              </button>
+            </div>
+          </CardFooter>
+        </form>
+      </Card>
+    )
   }
 
   if (step === 'mfa') {
@@ -215,13 +387,12 @@ export function LoginForm() {
                 inputMode="numeric"
                 autoComplete="one-time-code"
                 pattern="\d{6}"
-                maxLength={6}
                 placeholder="000000"
                 required
                 className="w-full text-center tracking-[0.4em] font-mono text-2xl py-2.5 px-3 rounded-xl border border-[#E5DED1] bg-[#FFFCF5] text-[#292720] placeholder:text-[#DDD5C7] focus:outline-none focus:border-[#9C7D47] focus:ring-2 focus:ring-[#C5A878]/25 transition-all shadow-2xs"
                 value={mfaCode}
                 onChange={(e) => {
-                  const val = e.target.value.replace(/\D/g, '')
+                  const val = sanitizeNumericOtp(e.target.value, TOTP_CODE_LENGTH)
                   setMfaCode(val)
                   if (error) setError(null)
                 }}
@@ -348,15 +519,34 @@ export function LoginForm() {
                 <span>{error}</span>
               </div>
               {showResend && (
-                <button
-                  type="button"
-                  onClick={handleResendConfirmation}
-                  disabled={resending}
-                  className="mt-1 flex items-center gap-1.5 text-xs text-[#9C7D47] hover:underline font-medium cursor-pointer"
-                >
-                  <Mail className="h-3.5 w-3.5" />
-                  {resending ? 'Sending...' : 'Resend verification email'}
-                </button>
+                <div className="mt-1 flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={handleResendConfirmation}
+                    disabled={resending || resendCooldown > 0}
+                    className="flex items-center gap-1.5 text-xs text-[#9C7D47] hover:underline font-medium cursor-pointer disabled:opacity-60"
+                  >
+                    <Mail className="h-3.5 w-3.5" />
+                    {resending
+                      ? 'Sending...'
+                      : resendCooldown > 0
+                        ? `Resend in ${resendCooldown}s`
+                        : 'Resend verification email'}
+                  </button>
+                  {email.includes('@') && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setError(null)
+                        setEmailOtpCode('')
+                        setStep('verify_email')
+                      }}
+                      className="text-xs font-semibold text-[#292720] hover:text-[#9C7D47] underline cursor-pointer"
+                    >
+                      Enter verification code
+                    </button>
+                  )}
+                </div>
               )}
             </div>
           )}

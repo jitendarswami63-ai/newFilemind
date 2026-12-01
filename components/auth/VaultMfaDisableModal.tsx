@@ -4,6 +4,12 @@ import React, { useState, useRef } from 'react'
 import { createClient } from '@/lib/supabase/client'
 import { AlertTriangle, AlertCircle, Loader2, X } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
+import {
+  TOTP_CODE_LENGTH,
+  formatOtpErrorMessage,
+  isValidTotpCode,
+  sanitizeNumericOtp,
+} from '@/lib/auth/otp'
 
 interface VaultMfaDisableModalProps {
   isOpen: boolean
@@ -31,9 +37,9 @@ export function VaultMfaDisableModal({
 
   const handleDisable = async (e: React.FormEvent) => {
     e.preventDefault()
-    const cleanCode = code.trim().replace(/\s+/g, '')
+    const cleanCode = sanitizeNumericOtp(code, TOTP_CODE_LENGTH)
 
-    if (cleanCode.length !== 6 || !/^\d{6}$/.test(cleanCode)) {
+    if (!isValidTotpCode(cleanCode)) {
       setError('Please enter the current 6-digit code from Google Authenticator to confirm.')
       return
     }
@@ -44,17 +50,8 @@ export function VaultMfaDisableModal({
     try {
       const supabase = createClient()
 
-      const { data: challengeData, error: challengeErr } = await supabase.auth.mfa.challenge({
+      const { error: verifyErr } = await supabase.auth.mfa.challengeAndVerify({
         factorId,
-      })
-
-      if (challengeErr) {
-        throw challengeErr
-      }
-
-      const { error: verifyErr } = await supabase.auth.mfa.verify({
-        factorId,
-        challengeId: challengeData.id,
         code: cleanCode,
       })
 
@@ -75,18 +72,7 @@ export function VaultMfaDisableModal({
       onSuccess()
       onClose()
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err)
-      if (
-        msg.toLowerCase().includes('invalid totp') ||
-        msg.toLowerCase().includes('invalid code') ||
-        msg.toLowerCase().includes('invalid')
-      ) {
-        setError(
-          'Invalid TOTP code entered. Please ensure your device clock is set to "Automatic" and try the current code.'
-        )
-      } else {
-        setError(msg)
-      }
+      setError(formatOtpErrorMessage(err, 'totp'))
     } finally {
       setLoading(false)
     }
@@ -148,11 +134,10 @@ export function VaultMfaDisableModal({
               inputMode="numeric"
               autoComplete="one-time-code"
               pattern="\d{6}"
-              maxLength={6}
               placeholder="000000"
               value={code}
               onChange={(e) => {
-                const val = e.target.value.replace(/\D/g, '')
+                const val = sanitizeNumericOtp(e.target.value, TOTP_CODE_LENGTH)
                 setCode(val)
                 if (error) setError(null)
               }}

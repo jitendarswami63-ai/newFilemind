@@ -17,6 +17,12 @@ import {
   Info,
 } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
+import {
+  TOTP_CODE_LENGTH,
+  formatOtpErrorMessage,
+  isValidTotpCode,
+  sanitizeNumericOtp,
+} from '@/lib/auth/otp'
 
 interface VaultMfaEnrollmentModalProps {
   isOpen: boolean
@@ -171,9 +177,9 @@ export function VaultMfaEnrollmentModal({
 
   const handleVerify = async (e: React.FormEvent) => {
     e.preventDefault()
-    const cleanCode = verificationCode.trim().replace(/\s+/g, '')
+    const cleanCode = sanitizeNumericOtp(verificationCode, TOTP_CODE_LENGTH)
 
-    if (cleanCode.length !== 6 || !/^\d{6}$/.test(cleanCode)) {
+    if (!isValidTotpCode(cleanCode)) {
       setError('Please enter the 6-digit code from Google Authenticator.')
       return
     }
@@ -189,54 +195,21 @@ export function VaultMfaEnrollmentModal({
     try {
       const supabase = createClient()
 
-      let verifySuccess = false
       const { error: cvErr } = await supabase.auth.mfa.challengeAndVerify({
         factorId,
         code: cleanCode,
       })
 
-      if (!cvErr) {
-        verifySuccess = true
-      } else {
-        const { data: challengeData, error: challengeErr } = await supabase.auth.mfa.challenge({
-          factorId,
-        })
-
-        if (challengeErr) {
-          throw challengeErr
-        }
-
-        const { error: verifyErr } = await supabase.auth.mfa.verify({
-          factorId,
-          challengeId: challengeData.id,
-          code: cleanCode,
-        })
-
-        if (verifyErr) {
-          throw verifyErr
-        }
-        verifySuccess = true
+      if (cvErr) {
+        throw cvErr
       }
 
-      if (verifySuccess) {
-        await supabase.auth.refreshSession()
-        router.refresh()
-        onSuccess()
-        onClose()
-      }
+      await supabase.auth.refreshSession()
+      router.refresh()
+      onSuccess()
+      onClose()
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err)
-      if (
-        msg.toLowerCase().includes('invalid totp') ||
-        msg.toLowerCase().includes('invalid code') ||
-        msg.toLowerCase().includes('invalid')
-      ) {
-        setError(
-          'Invalid TOTP code. Please make sure: (1) You enter the current 6-digit code for "FileMind", and (2) Your phone time is set to "Automatic".'
-        )
-      } else {
-        setError(msg)
-      }
+      setError(formatOtpErrorMessage(err, 'totp'))
     } finally {
       setVerifying(false)
     }
@@ -458,11 +431,10 @@ export function VaultMfaEnrollmentModal({
                   inputMode="numeric"
                   autoComplete="one-time-code"
                   pattern="\d{6}"
-                  maxLength={6}
                   placeholder="000000"
                   value={verificationCode}
                   onChange={(e) => {
-                    const val = e.target.value.replace(/\D/g, '')
+                    const val = sanitizeNumericOtp(e.target.value, TOTP_CODE_LENGTH)
                     setVerificationCode(val)
                     if (error) setError(null)
                   }}

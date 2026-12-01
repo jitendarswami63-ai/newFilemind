@@ -5,6 +5,12 @@ import { useRouter } from 'next/navigation'
 import { createClient } from '@/lib/supabase/client'
 import { Lock, ShieldCheck, AlertCircle, Loader2, ArrowRight } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
+import {
+  TOTP_CODE_LENGTH,
+  formatOtpErrorMessage,
+  isValidTotpCode,
+  sanitizeNumericOtp,
+} from '@/lib/auth/otp'
 
 interface VaultMfaUnlockChallengeProps {
   factorId?: string
@@ -65,9 +71,9 @@ export function VaultMfaUnlockChallenge({
 
   const handleUnlock = async (e: React.FormEvent) => {
     e.preventDefault()
-    const cleanCode = code.trim().replace(/\s+/g, '')
+    const cleanCode = sanitizeNumericOtp(code, TOTP_CODE_LENGTH)
 
-    if (cleanCode.length !== 6 || !/^\d{6}$/.test(cleanCode)) {
+    if (!isValidTotpCode(cleanCode)) {
       setError('Please enter the 6-digit code from Google Authenticator.')
       return
     }
@@ -83,56 +89,23 @@ export function VaultMfaUnlockChallenge({
     try {
       const supabase = createClient()
 
-      let verifySuccess = false
       const { error: cvErr } = await supabase.auth.mfa.challengeAndVerify({
         factorId: resolvedFactorId,
         code: cleanCode,
       })
 
-      if (!cvErr) {
-        verifySuccess = true
-      } else {
-        const { data: challengeData, error: challengeErr } = await supabase.auth.mfa.challenge({
-          factorId: resolvedFactorId,
-        })
-
-        if (challengeErr) {
-          throw challengeErr
-        }
-
-        const { error: verifyErr } = await supabase.auth.mfa.verify({
-          factorId: resolvedFactorId,
-          challengeId: challengeData.id,
-          code: cleanCode,
-        })
-
-        if (verifyErr) {
-          throw verifyErr
-        }
-        verifySuccess = true
+      if (cvErr) {
+        throw cvErr
       }
 
-      if (verifySuccess) {
-        await supabase.auth.refreshSession()
-        await fetch('/api/auth/mfa/unlock', { method: 'POST' }).catch(() => {})
-        router.refresh()
-        if (onUnlocked) {
-          onUnlocked()
-        }
+      await supabase.auth.refreshSession()
+      await fetch('/api/auth/mfa/unlock', { method: 'POST' }).catch(() => {})
+      router.refresh()
+      if (onUnlocked) {
+        onUnlocked()
       }
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err)
-      if (
-        msg.toLowerCase().includes('invalid totp') ||
-        msg.toLowerCase().includes('invalid code') ||
-        msg.toLowerCase().includes('invalid')
-      ) {
-        setError(
-          'Invalid TOTP code entered. Please ensure your device clock is set to "Automatic" and try the current code.'
-        )
-      } else {
-        setError(msg)
-      }
+      setError(formatOtpErrorMessage(err, 'totp'))
     } finally {
       setLoading(false)
     }
@@ -174,11 +147,10 @@ export function VaultMfaUnlockChallenge({
               inputMode="numeric"
               autoComplete="one-time-code"
               pattern="\d{6}"
-              maxLength={6}
               placeholder="000000"
               value={code}
               onChange={(e) => {
-                const val = e.target.value.replace(/\D/g, '')
+                const val = sanitizeNumericOtp(e.target.value, TOTP_CODE_LENGTH)
                 setCode(val)
                 if (error) setError(null)
               }}
