@@ -1,11 +1,34 @@
 import type { AuthError, Session, SupabaseClient, User } from '@supabase/supabase-js'
 
 export const EMAIL_OTP_MIN_LENGTH = 6
-export const EMAIL_OTP_MAX_LENGTH = 8
+export const EMAIL_OTP_MAX_LENGTH = 10
 export const TOTP_CODE_LENGTH = 6
+export const RESEND_COOLDOWN_SECONDS = 60
+
+export const PENDING_SIGNUP_STORAGE_KEY = 'filemind_pending_signup'
+
+export interface PendingSignupState {
+  email: string
+  next: string
+  resendAvailableAt: number
+}
 
 export function normalizeEmailAddress(raw: string): string {
   return (raw || '').trim().toLowerCase()
+}
+
+export function sanitizeInternalPath(raw?: string | null, fallback = '/dashboard'): string {
+  if (raw && raw.startsWith('/') && !raw.startsWith('//') && !raw.startsWith('/\\')) {
+    return raw
+  }
+  return fallback
+}
+
+export function buildAuthCallbackUrl(origin: string, nextPath?: string | null): string {
+  const callbackUrl = new URL(`${origin}/auth/callback`)
+  const safeNext = sanitizeInternalPath(nextPath, '/dashboard')
+  callbackUrl.searchParams.set('next', safeNext)
+  return callbackUrl.toString()
 }
 
 export function sanitizeNumericOtp(raw: string, maxLength: number = EMAIL_OTP_MAX_LENGTH): string {
@@ -21,6 +44,19 @@ export function isValidEmailOtp(raw: string): boolean {
 export function isValidTotpCode(raw: string): boolean {
   const clean = sanitizeNumericOtp(raw, TOTP_CODE_LENGTH)
   return clean.length === TOTP_CODE_LENGTH
+}
+
+export function isUserEmailVerified(user?: {
+  email_confirmed_at?: string | null
+  confirmed_at?: string | null
+  app_metadata?: Record<string, unknown>
+} | null): boolean {
+  if (!user) return false
+  return Boolean(
+    user.email_confirmed_at ||
+    user.confirmed_at ||
+    user.app_metadata?.provider === 'google'
+  )
 }
 
 export function extractCooldownSeconds(message?: string | null): number | null {
@@ -45,7 +81,11 @@ export function formatOtpErrorMessage(err: unknown, context: 'email_otp' | 'totp
     const secs = extractCooldownSeconds(raw)
     return secs
       ? `Too many verification requests. Please wait ${secs} seconds before trying again.`
-      : 'Too many verification attempts. Please wait a moment before trying again.'
+      : 'Email sending rate limit reached. Please wait a few minutes before requesting another verification email.'
+  }
+
+  if (lower.includes('network') || lower.includes('failed to fetch') || lower.includes('fetch failed')) {
+    return 'Unable to reach the authentication service. Please check your connection and try again.'
   }
 
   if (context === 'totp') {
@@ -56,7 +96,7 @@ export function formatOtpErrorMessage(err: unknown, context: 'email_otp' | 'totp
   }
 
   if (lower.includes('otp_expired') || lower.includes('expired') || lower.includes('invalid') || lower.includes('token')) {
-    return 'Verification code is invalid or expired. Enter all 6–8 digits from your latest email, or click Resend code for a fresh one.'
+    return 'Verification code is invalid or expired. Enter the full numeric code from your latest email, or click Resend Email for a fresh one.'
   }
 
   return raw || 'Unable to verify email code. Please check the digits and try again.'
@@ -106,7 +146,7 @@ export async function verifyEmailVerificationOtp(
       verified: false,
       session: null,
       user: null,
-      error: 'Please enter the full 6 to 8-digit verification code sent to your email.',
+      error: `Please enter the full ${EMAIL_OTP_MIN_LENGTH} to ${EMAIL_OTP_MAX_LENGTH}-digit verification code sent to your email.`,
     }
   }
 
@@ -152,5 +192,48 @@ export async function verifyEmailVerificationOtp(
     session: null,
     user: null,
     error: formatOtpErrorMessage(primary.error, 'email_otp'),
+  }
+}
+
+export interface ResendVerificationOutcome {
+  sent: boolean
+  cooldownSeconds: number
+  error: string | null
+}
+
+export async function resendSignupVerificationEmail(
+  supabase: SupabaseClient,
+  params: { email: string; emailRedirectTo: string }
+): Promise<ResendVerificationOutcome> {
+  const cleanEmail = normalizeEmailAddress(params.email)
+  if (!cleanEmail || !cleanEmail.includes('@')) {
+    return {
+      sent: false,
+      cooldownSeconds: 0,
+      error: 'Please enter a valid email address first.',
+    }
+  }
+
+  const { error } = await supabase.auth.resend({
+    type: 'signup',
+    email: cleanEmail,
+    options: {
+      emailRedirectTo: params.emailRedirectTo,
+    },
+  })
+
+  if (error) {
+    const secs = extractCooldownSeconds(error.message) ?? 0
+    return {
+      sent: false,
+      cooldownSeconds: secs,
+      error: formatOtpErrorMessage(error, 'email_otp'),
+    }
+  }
+
+  return {
+    sent: true,
+    cooldownSeconds: RESEND_COOLDOWN_SECONDS,
+    error: null,
   }
 }

@@ -11,6 +11,10 @@ export async function updateSession(request: NextRequest) {
     },
   })
 
+  if (request.nextUrl.pathname === '/auth/callback') {
+    return supabaseResponse
+  }
+
   const hasAuthCookies = request.cookies.getAll().some((c) => c.name.startsWith('sb-'))
   if (!hasAuthCookies) {
     return supabaseResponse

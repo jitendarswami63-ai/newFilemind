@@ -2,6 +2,7 @@ import type { Metadata } from 'next'
 import { redirect } from 'next/navigation'
 import { headers } from 'next/headers'
 import { getAuthenticatedUser } from '@/lib/supabase/server'
+import { isUserEmailVerified } from '@/lib/auth/otp'
 import { DashboardShell } from '@/components/layout/DashboardShell'
 
 export const dynamic = 'force-dynamic'
@@ -37,6 +38,11 @@ export default async function DashboardLayout({
       ? targetUrl
       : '/dashboard'
     redirect(`/login?next=${encodeURIComponent(safeTarget)}`)
+  }
+
+  if (!isUserEmailVerified(user)) {
+    const emailQuery = user.email ? `?email=${encodeURIComponent(user.email)}` : ''
+    redirect(`/verify-email${emailQuery}`)
   }
 
   return <DashboardShell user={user}>{children}</DashboardShell>

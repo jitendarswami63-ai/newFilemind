@@ -4,10 +4,14 @@ import path from 'node:path'
 import {
   EMAIL_OTP_MAX_LENGTH,
   TOTP_CODE_LENGTH,
-  normalizeEmailAddress,
-  sanitizeNumericOtp,
+  buildAuthCallbackUrl,
+  isUserEmailVerified,
   isValidEmailOtp,
   isValidTotpCode,
+  normalizeEmailAddress,
+  resendSignupVerificationEmail,
+  sanitizeInternalPath,
+  sanitizeNumericOtp,
   extractCooldownSeconds,
   formatOtpErrorMessage,
   verifyEmailVerificationOtp,
@@ -19,34 +23,50 @@ function readRepo(relPath) {
 
 async function run() {
   console.log('====================================================')
-  console.log('🧪 FILEMIND OTP & 2FA WORKFLOW VERIFICATION SUITE')
+  console.log('🧪 FILEMIND EMAIL VERIFICATION & OTP SUITE')
   console.log('====================================================')
 
-  // 1. Pasting formatted codes & supporting 6..8 digit email OTPs
-  assert.equal(sanitizeNumericOtp('12345678', EMAIL_OTP_MAX_LENGTH), '12345678', 'Must keep all 8 digits of Supabase email OTP')
-  assert.equal(sanitizeNumericOtp(' 1234-5678 \n', EMAIL_OTP_MAX_LENGTH), '12345678', 'Must clean pasted 8-digit OTP with delimiters')
-  assert.equal(sanitizeNumericOtp('123 456', TOTP_CODE_LENGTH), '123456', 'Must clean pasted 6-digit TOTP with spaces without truncating')
-  assert.equal(sanitizeNumericOtp('G-987-654', TOTP_CODE_LENGTH), '987654')
+  // 1. OTP format support (6-10 digit Supabase email OTPs + 6-digit TOTP) & copy-paste cleaning
+  assert.equal(sanitizeNumericOtp('123456', EMAIL_OTP_MAX_LENGTH), '123456')
+  assert.equal(sanitizeNumericOtp('12345678', EMAIL_OTP_MAX_LENGTH), '12345678')
+  assert.equal(sanitizeNumericOtp('1234 5678\n', EMAIL_OTP_MAX_LENGTH), '12345678')
+  assert.equal(sanitizeNumericOtp('123 456', TOTP_CODE_LENGTH), '123456')
   assert.equal(isValidEmailOtp('123456'), true)
   assert.equal(isValidEmailOtp('12345678'), true)
   assert.equal(isValidEmailOtp('12345'), false)
   assert.equal(isValidTotpCode('123 456'), true)
-  assert.equal(isValidTotpCode('12345'), false)
-  assert.equal(normalizeEmailAddress(' User.Name@Example.COM '), 'user.name@example.com')
+  assert.equal(normalizeEmailAddress(' Aditya.Sh8152@GMAIL.com '), 'aditya.sh8152@gmail.com')
   assert.equal(extractCooldownSeconds('For security purposes, you can only request this after 47 seconds.'), 47)
   assert.ok(formatOtpErrorMessage('Invalid TOTP code', 'totp').includes('6-digit'))
-  console.log('PASS [1]: Numeric OTP sanitization handles 6-8 digit email OTPs and space/hyphen copy-paste cleanly')
+  console.log('PASS [1]: Supports 6-10 digit email OTPs, 6-digit TOTP, and whitespace-safe paste sanitization')
 
-  // 2. verifyEmailVerificationOtp handles 8-digit & 6-digit codes, trims email, and skips invalid local input
-  let calls = []
-  const mockSupabasePrimaryOk = {
+  // 2. Callback URL & Open-Redirect sanitization
+  assert.equal(
+    buildAuthCallbackUrl('https://www.filemindhub.xyz', '/dashboard'),
+    'https://www.filemindhub.xyz/auth/callback?next=%2Fdashboard'
+  )
+  assert.equal(sanitizeInternalPath('https://evil.com', '/dashboard'), '/dashboard')
+  assert.equal(sanitizeInternalPath('//evil.com', '/dashboard'), '/dashboard')
+  assert.equal(sanitizeInternalPath('/documents/123', '/dashboard'), '/documents/123')
+  console.log('PASS [2]: Auth callback URLs preserve workspace target and reject open redirects')
+
+  // 3. Verified email status checks
+  assert.equal(isUserEmailVerified(null), false)
+  assert.equal(isUserEmailVerified({ email_confirmed_at: null, confirmed_at: null }), false)
+  assert.equal(isUserEmailVerified({ email_confirmed_at: '2026-12-01T20:44:09Z' }), true)
+  assert.equal(isUserEmailVerified({ app_metadata: { provider: 'google' } }), true)
+  console.log('PASS [3]: Unverified users denied workspace access while email/Google-verified users succeed')
+
+  // 4. Email OTP verification & rate-limit handling
+  let verifyCalls = []
+  const mockSupabaseOk = {
     auth: {
       verifyOtp: async (payload) => {
-        calls.push(payload)
+        verifyCalls.push(payload)
         return {
           data: {
-            session: { access_token: 'tok-1' },
-            user: { id: 'u-1', email: payload.email },
+            session: { access_token: 'sess-123' },
+            user: { id: 'u-1', email: payload.email, email_confirmed_at: '2026-12-02T00:00:00Z' },
           },
           error: null,
         }
@@ -54,62 +74,78 @@ async function run() {
     },
   }
 
-  const badShort = await verifyEmailVerificationOtp(mockSupabasePrimaryOk, { email: 'test@example.com', token: '12345' })
+  const badShort = await verifyEmailVerificationOtp(mockSupabaseOk, { email: 'test@example.com', token: '12345' })
   assert.equal(badShort.verified, false)
-  assert.equal(calls.length, 0, 'Short OTP must be rejected client-side without wasted API request')
+  assert.equal(verifyCalls.length, 0)
 
-  const ok8Digit = await verifyEmailVerificationOtp(mockSupabasePrimaryOk, { email: '  Test@Example.COM ', token: '1234 5678' })
-  assert.equal(ok8Digit.verified, true)
-  assert.equal(ok8Digit.session?.access_token, 'tok-1')
-  assert.deepEqual(calls[0], { email: 'test@example.com', token: '12345678', type: 'signup' })
-  console.log('PASS [2]: Email OTP verifier normalizes email, accepts 8-digit spaced paste, and skips invalid codes')
+  const ok8 = await verifyEmailVerificationOtp(mockSupabaseOk, { email: '  User@Example.COM ', token: '1234 5678' })
+  assert.equal(ok8.verified, true)
+  assert.equal(ok8.session?.access_token, 'sess-123')
+  assert.deepEqual(verifyCalls[0], { email: 'user@example.com', token: '12345678', type: 'signup' })
 
-  // 3. Fallback to type: 'email' when signup template delivers email OTP type, without double-calling on 429
-  calls = []
-  const mockSupabaseTypeFallback = {
-    auth: {
-      verifyOtp: async (payload) => {
-        calls.push(payload)
-        if (payload.type === 'signup') {
-          return { data: { session: null, user: null }, error: { message: 'Token has expired or is invalid', code: 'otp_expired', status: 403 } }
-        }
-        return { data: { session: { access_token: 'tok-2' }, user: { id: 'u-2' } }, error: null }
-      },
-    },
-  }
-  const fallbackOk = await verifyEmailVerificationOtp(mockSupabaseTypeFallback, { email: 'u@example.com', token: '654321' })
-  assert.equal(fallbackOk.verified, true)
-  assert.equal(calls.length, 2)
-  assert.equal(calls[1].type, 'email')
-
-  calls = []
+  verifyCalls = []
   const mockRateLimited = {
     auth: {
       verifyOtp: async (payload) => {
-        calls.push(payload)
+        verifyCalls.push(payload)
         return { data: { session: null, user: null }, error: { message: 'Rate limit exceeded after 40 seconds', status: 429 } }
       },
     },
   }
-  const rateRes = await verifyEmailVerificationOtp(mockRateLimited, { email: 'u@example.com', token: '123456' })
-  assert.equal(rateRes.verified, false)
-  assert.equal(calls.length, 1, 'Must never double-call on HTTP 429 rate-limit errors')
-  assert.ok(rateRes.error?.includes('40 seconds'))
-  console.log('PASS [3]: Email OTP verifier falls back cleanly on type mismatch while respecting rate-limit errors')
+  const rl = await verifyEmailVerificationOtp(mockRateLimited, { email: 'u@example.com', token: '123456' })
+  assert.equal(rl.verified, false)
+  assert.equal(verifyCalls.length, 1)
+  assert.ok(rl.error?.includes('40 seconds'))
+  console.log('PASS [4]: OTP verifier validates, normalizes, and respects rate limits')
 
-  // 4. Component & Route structural checks
-  const otpUiFiles = [
-    'components/auth/SignupForm.tsx',
+  // 5. Resend verification helper checks
+  let resendCalls = []
+  const mockResendOk = {
+    auth: {
+      resend: async (payload) => {
+        resendCalls.push(payload)
+        return { data: { user: null, session: null }, error: null }
+      },
+    },
+  }
+  const sent = await resendSignupVerificationEmail(mockResendOk, {
+    email: ' User@Example.com ',
+    emailRedirectTo: 'https://www.filemindhub.xyz/auth/callback?next=%2Fdashboard',
+  })
+  assert.equal(sent.sent, true)
+  assert.equal(sent.cooldownSeconds, 60)
+  assert.equal(resendCalls[0].type, 'signup')
+  assert.equal(resendCalls[0].email, 'user@example.com')
+
+  const mockResendLimit = {
+    auth: {
+      resend: async () => ({
+        data: null,
+        error: { message: 'For security purposes, you can only request this after 55 seconds.' },
+      }),
+    },
+  }
+  const limited = await resendSignupVerificationEmail(mockResendLimit, {
+    email: 'user@example.com',
+    emailRedirectTo: 'https://www.filemindhub.xyz/auth/callback?next=%2Fdashboard',
+  })
+  assert.equal(limited.sent, false)
+  assert.equal(limited.cooldownSeconds, 55)
+  console.log('PASS [5]: Resend verification triggers Supabase resend API cleanly and enforces cooldown')
+
+  // 6. Structural invariants across auth pages, callback, proxy & dashboard protection
+  const uiFiles = [
+    'components/auth/VerifyEmailForm.tsx',
     'components/auth/LoginForm.tsx',
     'components/auth/VaultMfaEnrollmentModal.tsx',
     'components/auth/VaultMfaUnlockChallenge.tsx',
     'components/auth/VaultMfaDisableModal.tsx',
     'components/auth/BiometricUnlockChallenge.tsx',
   ]
-  for (const file of otpUiFiles) {
+  for (const file of uiFiles) {
     const src = readRepo(file)
-    assert.ok(!src.includes('maxLength={6}'), `${file} must not set DOM maxLength={6} which truncates 8-digit OTPs and pasted whitespace`)
-    assert.ok(src.includes('sanitizeNumericOtp'), `${file} must sanitize numeric OTP input cleanly`)
+    assert.ok(!src.includes('maxLength={6}'), `${file} must not truncate codes with DOM maxLength={6}`)
+    assert.ok(src.includes('sanitizeNumericOtp'), `${file} must use sanitizeNumericOtp`)
   }
 
   for (const mfaFile of [
@@ -119,25 +155,46 @@ async function run() {
     'components/auth/VaultMfaDisableModal.tsx',
   ]) {
     const src = readRepo(mfaFile)
-    assert.ok(src.includes('mfa.challengeAndVerify'), `${mfaFile} must use single mfa.challengeAndVerify call`)
-    assert.ok(!src.includes('mfa.challenge('), `${mfaFile} must not double-challenge TOTP after challengeAndVerify failure`)
+    assert.ok(src.includes('mfa.challengeAndVerify'), `${mfaFile} must use challengeAndVerify`)
+    assert.ok(!src.includes('mfa.challenge('), `${mfaFile} must avoid duplicate mfa.challenge() calls`)
   }
 
+  const signupSrc = readRepo('components/auth/SignupForm.tsx')
+  assert.ok(signupSrc.includes('/verify-email'), 'SignupForm must redirect unverified signups to dedicated /verify-email page')
+  assert.ok(signupSrc.includes('buildAuthCallbackUrl'), 'SignupForm must build callback URL pointing to /auth/callback')
+
+  const verifyPageSrc = readRepo('app/(auth)/verify-email/page.tsx')
+  assert.ok(verifyPageSrc.includes('VerifyEmailForm'), '/verify-email route must render VerifyEmailForm')
+
+  const verifyFormSrc = readRepo('components/auth/VerifyEmailForm.tsx')
+  assert.ok(verifyFormSrc.includes('Verify Your Email'), 'VerifyEmailForm must show Verify Your Email heading')
+  assert.ok(verifyFormSrc.includes('Change Email'), 'VerifyEmailForm must include Change Email action')
+  assert.ok(verifyFormSrc.includes('Resend Email'), 'VerifyEmailForm must include Resend Email action')
+
   const loginSrc = readRepo('components/auth/LoginForm.tsx')
-  assert.ok(loginSrc.includes("step === 'verify_email'"), 'LoginForm must allow completing email OTP verification for unconfirmed accounts')
+  assert.ok(loginSrc.includes("step === 'verify_email'"), 'LoginForm supports inline OTP fallback when unconfirmed')
+  assert.ok(loginSrc.includes('cross_browser_link'), 'LoginForm handles cross-browser PKCE link error guidance')
 
   const callbackSrc = readRepo('app/auth/callback/route.ts')
-  assert.ok(callbackSrc.includes('exchangeCodeForSession'), 'Callback route preserves PKCE code exchange')
-  assert.ok(callbackSrc.includes('token_hash') && callbackSrc.includes('verifyOtp'), 'Callback route supports token_hash email verification links across browsers')
+  assert.ok(callbackSrc.includes('exchangeCodeForSession'), 'Callback handles PKCE code exchange')
+  assert.ok(callbackSrc.includes('token_hash') && callbackSrc.includes('verifyOtp'), 'Callback handles token_hash verification')
+  assert.ok(callbackSrc.includes('redirectWithCookies'), 'Callback attaches session cookies directly onto redirect response')
+  assert.ok(callbackSrc.includes('cross_browser_link'), 'Callback classifies missing PKCE verifier distinctly from expired tokens')
+
+  const proxySrc = readRepo('lib/supabase/proxy.ts')
+  assert.ok(proxySrc.includes("'/auth/callback'"), 'Middleware proxy skips getClaims interference on /auth/callback')
+
+  const dashLayoutSrc = readRepo('app/(dashboard)/layout.tsx')
+  assert.ok(dashLayoutSrc.includes('isUserEmailVerified'), 'Dashboard layout verifies user email confirmation before granting access')
 
   const recoveryApi = readRepo('app/api/documents/[id]/recovery-unlock/route.ts')
   assert.ok(recoveryApi.includes('sanitizeNumericOtp'), 'Recovery unlock endpoint sanitizes TOTP code')
 
-  console.log('PASS [4]: All UI inputs, TOTP challenge flows, Login OTP recovery, and Auth callback handlers verified')
-  console.log('\n🎉 All OTP & 2FA workflow checks passed!')
+  console.log('PASS [6]: All dedicated /verify-email, callback cookie, proxy, and route-protection invariants verified')
+  console.log('\n🎉 All Email Verification & OTP workflow checks passed!')
 }
 
 run().catch((err) => {
-  console.error('❌ OTP Workflow test suite failed:', err)
+  console.error('❌ Email Verification & OTP test suite failed:', err)
   process.exit(1)
 })

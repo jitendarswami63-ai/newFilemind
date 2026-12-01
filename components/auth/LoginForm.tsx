@@ -12,14 +12,33 @@ import { GoogleSignInButton } from './GoogleSignInButton'
 import {
   EMAIL_OTP_MAX_LENGTH,
   TOTP_CODE_LENGTH,
-  extractCooldownSeconds,
+  buildAuthCallbackUrl,
   formatOtpErrorMessage,
+  isUserEmailVerified,
   isValidEmailOtp,
   isValidTotpCode,
   normalizeEmailAddress,
+  resendSignupVerificationEmail,
   sanitizeNumericOtp,
   verifyEmailVerificationOtp,
 } from '@/lib/auth/otp'
+
+function mapUrlAuthError(errorParam: string | null): string | null {
+  if (!errorParam) return null
+  if (errorParam === 'cross_browser_link') {
+    return 'That verification link was opened in a different browser or app. If your email is now confirmed, sign in below — or click "Resend verification email" below to verify in this browser.'
+  }
+  if (errorParam === 'verification_link_expired') {
+    return 'This verification link has expired or was already used. Sign in below if your account is active, or resend a fresh verification email.'
+  }
+  if (errorParam === 'verification_link_denied') {
+    return 'Verification could not be completed. Please sign in or resend a fresh verification email.'
+  }
+  if (errorParam === 'verification_link_failed' || errorParam === 'auth_callback_failed') {
+    return 'Verification could not be completed automatically. Sign in below if your email is already confirmed, or resend a fresh verification email.'
+  }
+  return null
+}
 
 export function LoginForm() {
   const router = useRouter()
@@ -40,14 +59,11 @@ export function LoginForm() {
   const [mfaCode, setMfaCode] = useState('')
   const [emailOtpCode, setEmailOtpCode] = useState('')
   const [verifyingEmailOtp, setVerifyingEmailOtp] = useState(false)
-  const [error, setError] = useState<string | null>(() => {
-    if (errorParam === 'verification_link_failed' || errorParam === 'auth_callback_failed') {
-      return 'Verification link was invalid or expired. Sign in, resend verification email, or enter your email verification code.'
-    }
-    return null
-  })
+  const [error, setError] = useState<string | null>(() => mapUrlAuthError(errorParam))
   const [loading, setLoading] = useState(false)
-  const [showResend, setShowResend] = useState(false)
+  const [showResend, setShowResend] = useState(() =>
+    Boolean(errorParam && ['cross_browser_link', 'verification_link_expired', 'verification_link_failed', 'auth_callback_failed'].includes(errorParam))
+  )
   const [resending, setResending] = useState(false)
   const [resendCooldown, setResendCooldown] = useState(0)
   const [resendSuccess, setResendSuccess] = useState<string | null>(() =>
@@ -120,8 +136,8 @@ export function LoginForm() {
       return
     }
 
-    if (data?.user && !data.user.email_confirmed_at && !data.user.confirmed_at) {
-      setError('Please verify your email before logging in. Check your inbox for the confirmation link.')
+    if (data?.user && !isUserEmailVerified(data.user)) {
+      setError('Please verify your email before logging in. Enter your verification code or resend the email below.')
       setShowResend(true)
       setLoading(false)
       return
@@ -218,33 +234,37 @@ export function LoginForm() {
   }
 
   const handleResendConfirmation = async () => {
-    if (!email || resendCooldown > 0) return
+    if (resending || resendCooldown > 0) return
     const cleanEmail = normalizeEmailAddress(email)
+    if (!cleanEmail || !cleanEmail.includes('@')) {
+      setError('Please enter your email address above before requesting verification.')
+      return
+    }
     setEmail(cleanEmail)
     setResending(true)
     setError(null)
     setResendSuccess(null)
 
-    const callbackUrl = new URL(`${window.location.origin}/auth/callback`)
-    if (destination !== '/') {
-      callbackUrl.searchParams.set('next', destination)
-    }
+    const emailRedirectTo = buildAuthCallbackUrl(
+      window.location.origin,
+      destination === '/' ? '/dashboard' : destination
+    )
 
-    const { error: resendError } = await supabase.auth.resend({
-      type: 'signup',
+    const outcome = await resendSignupVerificationEmail(supabase, {
       email: cleanEmail,
-      options: {
-        emailRedirectTo: callbackUrl.toString(),
-      },
+      emailRedirectTo,
     })
 
-    if (resendError) {
-      const secs = extractCooldownSeconds(resendError.message)
-      if (secs) setResendCooldown(secs)
-      setError(formatOtpErrorMessage(resendError, 'email_otp'))
+    if (!outcome.sent) {
+      if (outcome.cooldownSeconds > 0) {
+        setResendCooldown(outcome.cooldownSeconds)
+      }
+      setError(outcome.error || 'Failed to send verification email.')
     } else {
-      setResendCooldown(60)
-      setResendSuccess(`Verification code & confirmation link sent to ${cleanEmail}.`)
+      setResendCooldown(outcome.cooldownSeconds)
+      setResendSuccess(
+        `If ${cleanEmail} is unconfirmed, a fresh verification email has been sent. Already confirmed? Return and sign in directly.`
+      )
       setStep('verify_email')
     }
     setResending(false)
@@ -269,8 +289,8 @@ export function LoginForm() {
             Verify Your Email
           </CardTitle>
           <CardDescription className="text-xs sm:text-sm text-[#777064] font-normal mt-1 max-w-xs mx-auto">
-            Enter the verification code (6–8 digits) sent to{' '}
-            <span className="text-[#9C7D47] font-semibold">{email}</span>.
+            Enter the verification code sent to{' '}
+            <span className="text-[#9C7D47] font-semibold break-all">{email}</span>.
           </CardDescription>
         </CardHeader>
 
@@ -533,19 +553,20 @@ export function LoginForm() {
                         ? `Resend in ${resendCooldown}s`
                         : 'Resend verification email'}
                   </button>
-                  {email.includes('@') && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setError(null)
-                        setEmailOtpCode('')
-                        setStep('verify_email')
-                      }}
-                      className="text-xs font-semibold text-[#292720] hover:text-[#9C7D47] underline cursor-pointer"
-                    >
-                      Enter verification code
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const clean = normalizeEmailAddress(email)
+                      const nextPath = destination === '/' ? '/dashboard' : destination
+                      const params = new URLSearchParams()
+                      if (clean) params.set('email', clean)
+                      if (nextPath && nextPath !== '/dashboard') params.set('next', nextPath)
+                      router.push(params.toString() ? `/verify-email?${params.toString()}` : '/verify-email')
+                    }}
+                    className="text-xs font-semibold text-[#292720] hover:text-[#9C7D47] underline cursor-pointer"
+                  >
+                    Open verification page →
+                  </button>
                 </div>
               )}
             </div>
