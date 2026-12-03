@@ -6,9 +6,10 @@ import dynamic from 'next/dynamic'
 import { StatusBadge } from './StatusBadge'
 import type { DocumentItem } from '@/types'
 import { formatDate, formatFileSize } from '@/lib/utils'
-import { FileText, ArrowUpRight, Trash2, Loader2, Zap, Lock, Share2 } from 'lucide-react'
+import { ArrowUpRight, Trash2, Loader2, Zap, Lock, Share2, RotateCcw } from 'lucide-react'
 import { prefetchSignedUrl } from '@/lib/viewer/signed-url-cache'
 import { getFileIconForFilename } from '@/lib/files/file-icons'
+import { isExtractionStalledForUi } from '@/lib/ai/extraction-budget'
 
 const ShareModal = dynamic(
   () => import('@/components/documents/ShareModal').then((m) => m.ShareModal),
@@ -17,11 +18,19 @@ const ShareModal = dynamic(
 
 interface DocumentCardProps {
   document: DocumentItem
+  nowMs?: number
   onDeleted?: (id: string) => void
+  onRetried?: (id: string) => void
 }
 
-export const DocumentCard = React.memo(function DocumentCard({ document, onDeleted }: DocumentCardProps) {
+export const DocumentCard = React.memo(function DocumentCard({
+  document,
+  nowMs = 0,
+  onDeleted,
+  onRetried,
+}: DocumentCardProps) {
   const [deleting, setDeleting] = useState(false)
+  const [retrying, setRetrying] = useState(false)
   const [showShareModal, setShowShareModal] = useState(false)
   const hoverTimerRef = useRef<NodeJS.Timeout | null>(null)
 
@@ -55,6 +64,41 @@ export const DocumentCard = React.memo(function DocumentCard({ document, onDelet
     } catch {
       alert('Deletion failed. Please try again.')
       setDeleting(false)
+    }
+  }
+
+  const isStalled =
+    nowMs > 0 &&
+    isExtractionStalledForUi({
+      status: document.status,
+      processingStage: document.processing_stage,
+      processingLockedAt: document.processing_locked_at,
+      updatedAt: document.updated_at,
+      nowMs,
+    })
+
+  const canRetry = document.status === 'failed' || isStalled
+
+  const handleRetry = async (e: React.MouseEvent) => {
+    e.preventDefault()
+    e.stopPropagation()
+    if (retrying) return
+
+    setRetrying(true)
+    try {
+      const res = await fetch(`/api/documents/${document.id}/retry`, {
+        method: 'POST',
+      })
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}))
+        throw new Error(data.error || 'Failed to retry analysis')
+      }
+      onRetried?.(document.id)
+      window.dispatchEvent(new CustomEvent('filemind:documents-updated'))
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Retry failed. Please try again.')
+    } finally {
+      setRetrying(false)
     }
   }
 
@@ -95,7 +139,26 @@ export const DocumentCard = React.memo(function DocumentCard({ document, onDelet
               status={document.status}
               embeddingStatus={document.embedding_status}
               processingStage={document.processing_stage}
+              isStalled={isStalled}
             />
+
+            {canRetry && (
+              <button
+                type="button"
+                onClick={handleRetry}
+                disabled={retrying}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-[#FAF5EC] hover:bg-[#F3E9D6] text-[#9C7D47] border border-[#E5DED1] transition-colors cursor-pointer"
+                title={isStalled ? 'Analysis stalled — retry now' : 'Retry analysis'}
+                aria-label="Retry analysis"
+              >
+                {retrying ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <RotateCcw className="h-3 w-3" />
+                )}
+                <span>Retry</span>
+              </button>
+            )}
 
             <button
               onClick={(e) => {
@@ -140,6 +203,12 @@ export const DocumentCard = React.memo(function DocumentCard({ document, onDelet
               {document.extracted_data.smart_title}
             </p>
           )}
+
+        {document.status === 'failed' && document.error_message && (
+          <p className="text-[11px] text-[#B91C1C] line-clamp-2 leading-relaxed mb-1.5">
+            {document.error_message}
+          </p>
+        )}
 
         {typeof document.extracted_data?.summary === 'string' &&
           document.extracted_data.summary.trim() && (

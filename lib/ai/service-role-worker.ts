@@ -5,6 +5,13 @@ import { STORAGE_BUCKET } from '@/lib/constants'
 import { storageService, StorageProvider } from '@/lib/storage/storage-service'
 import { NormalizedMetadataItem } from './schema'
 import { STALE_INDEXING_LOCK_MS } from './indexing-budget'
+import {
+  MAX_NON_CHECKPOINT_EXTRACTION_ATTEMPTS,
+  STALE_EXTRACTION_LOCK_MS,
+  isExtractionLockExpired,
+  isPausedCheckpointStage,
+} from './extraction-budget'
+import { broadcastJobStatusChange } from './telemetry/recorder'
 
 export interface AuthoritativeDocument {
   id: string
@@ -113,11 +120,79 @@ export async function getAuthoritativeDocument(
   }
 }
 
+export async function markExhaustedExtractionFailed(
+  documentId: string,
+  authoritativeUserId: string,
+  expectedAttempts: number
+): Promise<boolean> {
+  const client = getServiceRoleClient()
+  const nowIso = new Date().toISOString()
+  const errorMsg = 'Processing attempts exhausted (3/3). Please retry manually.'
+
+  const { data } = await client
+    .from('documents')
+    .update({
+      status: 'failed',
+      processing_stage: 'failed',
+      error_message: errorMsg,
+      processing_locked_at: null,
+      processing_token: null,
+      updated_at: nowIso,
+    })
+    .eq('id', documentId)
+    .eq('user_id', authoritativeUserId)
+    .eq('status', 'processing')
+    .eq('processing_attempts', expectedAttempts)
+    .select('id')
+    .maybeSingle()
+
+  if (data) {
+    await broadcastJobStatusChange({
+      documentId,
+      userId: authoritativeUserId,
+      feature: 'pdf_extraction',
+      status: 'extraction_failed',
+      detail: errorMsg,
+    })
+    return true
+  }
+
+  return false
+}
+
 export async function acquireLock(
   documentId: string,
-  authoritativeUserId: string
+  authoritativeUserId: string,
+  options?: { isManualRetry?: boolean }
 ): Promise<string | null> {
   const client = getServiceRoleClient()
+
+  const { data: currentDoc } = await client
+    .from('documents')
+    .select('id, status, processing_stage, processing_attempts, processing_locked_at')
+    .eq('id', documentId)
+    .eq('user_id', authoritativeUserId)
+    .maybeSingle()
+
+  if (!currentDoc) {
+    return null
+  }
+
+  const currentAttempts = typeof currentDoc.processing_attempts === 'number' ? currentDoc.processing_attempts : 0
+  const isCheckpointed = isPausedCheckpointStage(currentDoc.processing_stage)
+  const lockExpired = isExtractionLockExpired(currentDoc.processing_locked_at)
+
+  // Prevent infinite auto-retry loops if non-checkpointed attempts reached the retry cap
+  if (
+    !options?.isManualRetry &&
+    currentDoc.status === 'processing' &&
+    lockExpired &&
+    currentAttempts >= MAX_NON_CHECKPOINT_EXTRACTION_ATTEMPTS &&
+    !isCheckpointed
+  ) {
+    await markExhaustedExtractionFailed(documentId, authoritativeUserId, currentAttempts)
+    return null
+  }
 
   const { data, error } = await client.rpc('acquire_document_processing', {
     p_document_id: documentId,
@@ -128,29 +203,101 @@ export async function acquireLock(
     return data as string
   }
 
-  // Fallback for paused checkpoints (processing_locked_at IS NULL) or stale crashed locks (> 2m old)
-  const fallbackToken = crypto.randomUUID()
-  const twoMinutesAgoIso = new Date(Date.now() - 2 * 60 * 1000).toISOString()
-  const nowIso = new Date().toISOString()
+  // Atomic CAS fallback if the SQL RPC returned null/error (e.g. pending/stale migration skew)
+  const canAcquireViaFallback =
+    currentDoc.status === 'failed' ||
+    (currentDoc.status === 'pending' && currentAttempts < MAX_NON_CHECKPOINT_EXTRACTION_ATTEMPTS) ||
+    (currentDoc.status === 'processing' &&
+      lockExpired &&
+      (isCheckpointed || currentAttempts < MAX_NON_CHECKPOINT_EXTRACTION_ATTEMPTS || Boolean(options?.isManualRetry)))
 
-  const { data: resumed } = await client
+  if (!canAcquireViaFallback) {
+    return null
+  }
+
+  const fallbackToken = crypto.randomUUID()
+  const nowIso = new Date().toISOString()
+  const nextAttempts =
+    currentDoc.status === 'failed' || options?.isManualRetry ? 1 : currentAttempts + 1
+  const nextStage =
+    currentDoc.status === 'processing' && isCheckpointed ? currentDoc.processing_stage : 'starting'
+
+  let fallbackQuery = client
     .from('documents')
     .update({
       status: 'processing',
-      processing_stage: 'resuming',
+      processing_stage: nextStage,
       processing_locked_at: nowIso,
+      processing_attempts: nextAttempts,
       processing_token: fallbackToken,
       error_message: null,
       updated_at: nowIso,
     })
     .eq('id', documentId)
     .eq('user_id', authoritativeUserId)
-    .eq('status', 'processing')
-    .or(`processing_locked_at.is.null,processing_locked_at.lt.${twoMinutesAgoIso}`)
-    .select('processing_token')
-    .maybeSingle()
+    .eq('status', currentDoc.status)
+    .eq('processing_attempts', currentAttempts)
+
+  if (currentDoc.processing_locked_at) {
+    fallbackQuery = fallbackQuery.eq('processing_locked_at', currentDoc.processing_locked_at)
+  } else {
+    fallbackQuery = fallbackQuery.is('processing_locked_at', null)
+  }
+
+  const { data: resumed } = await fallbackQuery.select('processing_token').maybeSingle()
 
   return resumed?.processing_token || null
+}
+
+/**
+ * Sweeps exhausted non-checkpoint processing rows and returns the next claimable document
+ * (including NULL-locked retrying/paused rows) when SQL queue RPCs yield nothing or error.
+ */
+export async function findNextRecoverableDocument(
+  userId?: string
+): Promise<{ id: string; user_id: string } | null> {
+  const client = getServiceRoleClient()
+  const staleIso = new Date(Date.now() - STALE_EXTRACTION_LOCK_MS).toISOString()
+
+  let query = client
+    .from('documents')
+    .select('id, user_id, status, processing_stage, processing_attempts, processing_locked_at')
+    .in('status', ['pending', 'processing'])
+    .order('created_at', { ascending: true })
+    .limit(12)
+
+  if (userId) {
+    query = query.eq('user_id', userId)
+  }
+
+  const { data: candidates, error } = await query
+  if (error || !candidates || candidates.length === 0) {
+    return null
+  }
+
+  for (const row of candidates) {
+    const attempts = typeof row.processing_attempts === 'number' ? row.processing_attempts : 0
+    if (row.status === 'pending' && attempts < MAX_NON_CHECKPOINT_EXTRACTION_ATTEMPTS) {
+      return { id: row.id, user_id: row.user_id }
+    }
+
+    if (row.status === 'processing') {
+      const expired =
+        !row.processing_locked_at ||
+        row.processing_locked_at < staleIso
+      if (!expired) continue
+
+      const checkpointed = isPausedCheckpointStage(row.processing_stage)
+      if (attempts >= MAX_NON_CHECKPOINT_EXTRACTION_ATTEMPTS && !checkpointed) {
+        await markExhaustedExtractionFailed(row.id, row.user_id, attempts)
+        continue
+      }
+
+      return { id: row.id, user_id: row.user_id }
+    }
+  }
+
+  return null
 }
 
 /**

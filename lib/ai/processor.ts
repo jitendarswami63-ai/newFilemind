@@ -23,6 +23,10 @@ import type { StorageProvider } from '@/lib/storage/storage-service'
 import { DocumentAiOutputSchema, validatePageIntegrity, DocumentAiOutput, NormalizedMetadataItem } from './schema'
 import { indexDocument } from './index-document'
 import { computeRemainingIndexingBudgetMs } from './indexing-budget'
+import {
+  EXTRACTION_WALL_TIME_CUTOFF_RATIO,
+  getExtractionTimeoutMs,
+} from './extraction-budget'
 import { optimizePdfBuffer } from '@/lib/storage/optimizer'
 import { sanitizeFilename } from '@/lib/validation/filename'
 import {
@@ -146,6 +150,25 @@ const GEMINI_RESPONSE_SCHEMA = {
   required: ['doc_category', 'tags', 'metadata', 'pages', 'page_count', 'is_scanned'],
 }
 
+class ContentFilterBlockedError extends Error {
+  public readonly finishReason: string
+
+  constructor(message: string, finishReason: string) {
+    super(message)
+    this.name = 'ContentFilterBlockedError'
+    this.finishReason = finishReason
+  }
+}
+
+function extractGeminiFinishReason(response: unknown): string | undefined {
+  const candidates = (response as { candidates?: Array<{ finishReason?: string }> } | null | undefined)?.candidates
+  return Array.isArray(candidates) && candidates.length > 0 ? candidates[0]?.finishReason : undefined
+}
+
+function buildParaphraseFallbackPrompt(promptText: string): string {
+  return `${promptText}\n\nIMPORTANT: Instead of quoting potentially copyrighted text verbatim, produce comprehensive structured study and index notes in your own words covering every heading, course/reference code, formula, table, number, entity, and key concept for each 1-indexed page matching the JSON schema.`
+}
+
 interface ExtractGeminiOptions {
   geminiClient: GoogleGenAI
   pdfBuffer: Buffer
@@ -156,6 +179,7 @@ interface ExtractGeminiOptions {
   expectedPageCount?: number
   telemetry?: TelemetryContext
   isBisectionFallback?: boolean
+  deadlineMs?: number
 }
 
 async function extractStructuredDataWithGemini({
@@ -168,6 +192,7 @@ async function extractStructuredDataWithGemini({
   expectedPageCount,
   telemetry,
   isBisectionFallback = false,
+  deadlineMs,
 }: ExtractGeminiOptions): Promise<DocumentAiOutput> {
   let uploadedFileName: string | null = null
 
@@ -224,16 +249,129 @@ async function extractStructuredDataWithGemini({
 
     let response: { text?: string } | null = null
     let lastGenError: unknown = null
+    let triedParaphraseFallback = false
 
-    for (let modelIdx = 0; modelIdx < candidateModels.length; modelIdx++) {
-      const modelName = candidateModels[modelIdx]
-      for (let attempt = 0; attempt < 2; attempt++) {
-        ocrAttemptCount += 1
-        const attemptNumber = ocrAttemptCount
-        const isFallback = Boolean(isBisectionFallback || modelIdx > 0)
-        const genStartedAt = Date.now()
+    const invokeGeminiGenerate = async ({
+      modelName,
+      effectivePrompt,
+      attemptNumber,
+      isFallback,
+      temperature,
+    }: {
+      modelName: string
+      effectivePrompt: string
+      attemptNumber: number
+      isFallback: boolean
+      temperature?: number
+    }) => {
+      const remainingMs = deadlineMs ? deadlineMs - Date.now() : 60_000
+      if (remainingMs < 5_000) {
+        throw new Error('Serverless processing timeout: approaching execution budget before Gemini request.')
+      }
 
-        await startAiAttempt({
+      const callTimeoutMs = Math.min(20_000, Math.max(4_000, remainingMs - 2_500))
+      const genStartedAt = Date.now()
+
+      await startAiAttempt({
+        requestId: segmentRequestId,
+        attemptNumber,
+        userId: telemetry?.userId,
+        documentId,
+        billingTier: telemetry?.billingTier,
+        provider: 'gemini',
+        requestedModel,
+        actualModel: modelName,
+        feature: segmentFeature,
+        operationType: 'generate_content_file',
+        triggerSource,
+        isFallback,
+        isByok: Boolean(telemetry?.isByok),
+      })
+
+      try {
+        console.log(
+          `[DocumentAI] docId=${documentId} stage=generate attempt=${activeAttempt} model=${modelName} reqAttempt=${attemptNumber} status=started`
+        )
+        const generatePromise = geminiClient.models.generateContent({
+          model: modelName,
+          contents: [
+            {
+              fileData: {
+                fileUri: currentFile.uri,
+                mimeType: 'application/pdf',
+              },
+            },
+            {
+              text: effectivePrompt,
+            },
+          ],
+          config: {
+            systemInstruction: SYSTEM_INSTRUCTION,
+            responseMimeType: 'application/json',
+            responseSchema: GEMINI_RESPONSE_SCHEMA,
+            ...(typeof temperature === 'number' ? { temperature } : {}),
+          },
+        })
+
+        let timer: NodeJS.Timeout | null = null
+        const timeoutPromise = new Promise<{ text?: string }>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error(`Gemini generateContent timeout after ${Math.round(callTimeoutMs / 1000)}s on ${modelName}`)),
+            callTimeoutMs
+          )
+        })
+
+        let callResponse: { text?: string } | null = null
+        try {
+          callResponse = await Promise.race([generatePromise, timeoutPromise])
+        } finally {
+          if (timer) clearTimeout(timer)
+        }
+
+        const durationMs = Date.now() - genStartedAt
+        const usage = extractGeminiUsageMetadata(callResponse, { operationType: 'generate' })
+        const finishReason = extractGeminiFinishReason(callResponse)
+
+        if (callResponse && callResponse.text) {
+          const outcome = await recordAiAttempt({
+            requestId: segmentRequestId,
+            attemptNumber,
+            userId: telemetry?.userId,
+            documentId,
+            billingTier: telemetry?.billingTier,
+            provider: 'gemini',
+            requestedModel,
+            actualModel: modelName,
+            feature: segmentFeature,
+            operationType: 'generate_content_file',
+            triggerSource,
+            isFallback,
+            isByok: Boolean(telemetry?.isByok),
+            requestStatus: 'completed',
+            usage,
+            durationMs,
+          })
+          if (telemetry?._totals) {
+            telemetry._totals.tokens += outcome.totalTokens
+            telemetry._totals.costUsd += outcome.estimatedCostUsd ?? 0
+          }
+          console.log(
+            `[DocumentAI] docId=${documentId} stage=generate attempt=${activeAttempt} model=${modelName} status=completed`
+          )
+          return { response: callResponse, finishReason }
+        }
+
+        const errorCode =
+          finishReason === 'RECITATION'
+            ? 'RECITATION_BLOCKED'
+            : finishReason
+              ? `FILTER_${finishReason}`
+              : 'EMPTY_OCR_RESPONSE'
+        const errorSummary = finishReason
+          ? `Gemini model ${modelName} returned empty PDF OCR text (finishReason=${finishReason}).`
+          : `Gemini model ${modelName} returned empty PDF OCR text.`
+
+        await recordAiAttempt({
           requestId: segmentRequestId,
           attemptNumber,
           userId: telemetry?.userId,
@@ -247,120 +385,111 @@ async function extractStructuredDataWithGemini({
           triggerSource,
           isFallback,
           isByok: Boolean(telemetry?.isByok),
+          requestStatus: 'failed',
+          usage,
+          durationMs,
+          errorCode,
+          errorSummary,
         })
 
+        return { response: callResponse, finishReason, errorSummary }
+      } catch (genErr: unknown) {
+        const durationMs = Date.now() - genStartedAt
+        const classified = classifyProviderError(genErr)
+        await recordAiAttempt({
+          requestId: segmentRequestId,
+          attemptNumber,
+          userId: telemetry?.userId,
+          documentId,
+          billingTier: telemetry?.billingTier,
+          provider: 'gemini',
+          requestedModel,
+          actualModel: modelName,
+          feature: segmentFeature,
+          operationType: 'generate_content_file',
+          triggerSource,
+          isFallback,
+          isByok: Boolean(telemetry?.isByok),
+          requestStatus: 'failed',
+          usage: null,
+          durationMs,
+          httpStatus: classified.httpStatus,
+          errorCode: classified.errorCode,
+          errorSummary: classified.errorSummary,
+        })
+        throw genErr
+      }
+    }
+
+    for (let modelIdx = 0; modelIdx < candidateModels.length; modelIdx++) {
+      const modelName = candidateModels[modelIdx]
+      for (let attempt = 0; attempt < 2; attempt++) {
+        ocrAttemptCount += 1
+        const attemptNumber = ocrAttemptCount
+        const isFallback = Boolean(isBisectionFallback || modelIdx > 0)
+
         try {
-          console.log(
-            `[DocumentAI] docId=${documentId} stage=generate attempt=${activeAttempt} model=${modelName} retry=${attempt + 1} status=started`
-          )
-          const generatePromise = geminiClient.models.generateContent({
-            model: modelName,
-            contents: [
-              {
-                fileData: {
-                  fileUri: currentFile.uri,
-                  mimeType: 'application/pdf',
-                },
-              },
-              {
-                text: promptText,
-              },
-            ],
-            config: {
-              systemInstruction: SYSTEM_INSTRUCTION,
-              responseMimeType: 'application/json',
-              responseSchema: GEMINI_RESPONSE_SCHEMA,
-            },
+          const firstResult = await invokeGeminiGenerate({
+            modelName,
+            effectivePrompt: promptText,
+            attemptNumber,
+            isFallback,
           })
 
-          let timer: NodeJS.Timeout | null = null
-          const timeoutPromise = new Promise<{ text?: string }>((_, reject) => {
-            timer = setTimeout(() => reject(new Error(`Gemini generateContent timeout after 20s on ${modelName}`)), 20000)
-          })
-
-          try {
-            response = await Promise.race([generatePromise, timeoutPromise])
-          } finally {
-            if (timer) clearTimeout(timer)
-          }
-
-          const durationMs = Date.now() - genStartedAt
-          const usage = extractGeminiUsageMetadata(response, { operationType: 'generate' })
-
-          if (response && response.text) {
-            const outcome = await recordAiAttempt({
-              requestId: segmentRequestId,
-              attemptNumber,
-              userId: telemetry?.userId,
-              documentId,
-              billingTier: telemetry?.billingTier,
-              provider: 'gemini',
-              requestedModel,
-              actualModel: modelName,
-              feature: segmentFeature,
-              operationType: 'generate_content_file',
-              triggerSource,
-              isFallback,
-              isByok: Boolean(telemetry?.isByok),
-              requestStatus: 'completed',
-              usage,
-              durationMs,
-            })
-            if (telemetry?._totals) {
-              telemetry._totals.tokens += outcome.totalTokens
-              telemetry._totals.costUsd += outcome.estimatedCostUsd ?? 0
-            }
-            console.log(
-              `[DocumentAI] docId=${documentId} stage=generate attempt=${activeAttempt} model=${modelName} status=completed`
-            )
+          if (firstResult.response?.text) {
+            response = firstResult.response
             break
           }
 
-          await recordAiAttempt({
-            requestId: segmentRequestId,
-            attemptNumber,
-            userId: telemetry?.userId,
-            documentId,
-            billingTier: telemetry?.billingTier,
-            provider: 'gemini',
-            requestedModel,
-            actualModel: modelName,
-            feature: segmentFeature,
-            operationType: 'generate_content_file',
-            triggerSource,
-            isFallback,
-            isByok: Boolean(telemetry?.isByok),
-            requestStatus: 'failed',
-            usage,
-            durationMs,
-            errorCode: 'EMPTY_OCR_RESPONSE',
-            errorSummary: `Gemini model ${modelName} returned empty PDF OCR text.`,
-          })
+          const finishReason = firstResult.finishReason
+          lastGenError = new Error(
+            firstResult.errorSummary || `Gemini model ${modelName} returned empty PDF OCR text.`
+          )
+
+          // If Gemini's verbatim recitation filter blocked OCR, immediately run one structured-notes paraphrase pass
+          // on the same uploaded file instead of burning serverless budget repeating verbatim retries across 5 models.
+          if (finishReason === 'RECITATION') {
+            if (!triedParaphraseFallback && (!deadlineMs || deadlineMs - Date.now() > 6_000)) {
+              triedParaphraseFallback = true
+              ocrAttemptCount += 1
+              console.warn(
+                `[DocumentAI] docId=${documentId} model=${modelName} hit finishReason=RECITATION; retrying once with non-verbatim structured-notes extraction.`
+              )
+              const paraphraseResult = await invokeGeminiGenerate({
+                modelName,
+                effectivePrompt: buildParaphraseFallbackPrompt(promptText),
+                attemptNumber: ocrAttemptCount,
+                isFallback: true,
+                temperature: 0.4,
+              })
+              if (paraphraseResult.response?.text) {
+                response = paraphraseResult.response
+                break
+              }
+            }
+            throw new ContentFilterBlockedError(
+              'Document text triggered AI recitation filter and could not be extracted.',
+              'RECITATION'
+            )
+          }
+
+          if (
+            finishReason === 'SAFETY' ||
+            finishReason === 'PROHIBITED_CONTENT' ||
+            finishReason === 'BLOCKLIST' ||
+            finishReason === 'SPII'
+          ) {
+            throw new ContentFilterBlockedError(
+              `Document blocked by AI content safety filter (${finishReason}).`,
+              finishReason
+            )
+          }
         } catch (genErr: unknown) {
           lastGenError = genErr
-          const durationMs = Date.now() - genStartedAt
-          const classified = classifyProviderError(genErr)
-          await recordAiAttempt({
-            requestId: segmentRequestId,
-            attemptNumber,
-            userId: telemetry?.userId,
-            documentId,
-            billingTier: telemetry?.billingTier,
-            provider: 'gemini',
-            requestedModel,
-            actualModel: modelName,
-            feature: segmentFeature,
-            operationType: 'generate_content_file',
-            triggerSource,
-            isFallback,
-            isByok: Boolean(telemetry?.isByok),
-            requestStatus: 'failed',
-            usage: null,
-            durationMs,
-            httpStatus: classified.httpStatus,
-            errorCode: classified.errorCode,
-            errorSummary: classified.errorSummary,
-          })
+
+          if (genErr instanceof ContentFilterBlockedError) {
+            throw genErr
+          }
 
           const errStr = String(genErr instanceof Error ? genErr.message : genErr)
           const isTransient =
@@ -378,10 +507,12 @@ async function extractStructuredDataWithGemini({
             errStr.includes('tokens allowed') ||
             errStr.includes('exceeded your current quota') ||
             errStr.includes('per day limit') ||
-            errStr.includes('generate_content_free_tier_requests')
+            errStr.includes('generate_content_free_tier_requests') ||
+            errStr.toLowerCase().includes('recitation') ||
+            errStr.toLowerCase().includes('safety filter')
 
           console.warn(
-            `[DocumentAI] docId=${documentId} model=${modelName} attempt=${attempt + 1}/3 error:`,
+            `[DocumentAI] docId=${documentId} model=${modelName} attempt=${attempt + 1}/2 error:`,
             errStr.slice(0, 150)
           )
 
@@ -389,8 +520,11 @@ async function extractStructuredDataWithGemini({
             break
           }
 
-          if (isTransient && attempt < 2) {
+          if (isTransient && attempt < 1) {
             const delay = 1500 * Math.pow(2, attempt) + Math.random() * 500
+            if (deadlineMs && deadlineMs - Date.now() < delay + 5_000) {
+              throw new Error('Serverless processing timeout: insufficient budget for retry backoff.')
+            }
             await new Promise((r) => setTimeout(r, delay))
           } else {
             break
@@ -402,12 +536,18 @@ async function extractStructuredDataWithGemini({
         break
       }
 
+      if (lastGenError instanceof ContentFilterBlockedError) {
+        throw lastGenError
+      }
+
       const lastErrStr = String(lastGenError instanceof Error ? lastGenError.message : lastGenError)
       if (
         lastErrStr.includes('exceeds the supported page limit') ||
         lastErrStr.includes('page limit') ||
         lastErrStr.includes('token count exceeds') ||
-        lastErrStr.includes('tokens allowed')
+        lastErrStr.includes('tokens allowed') ||
+        lastErrStr.includes('approaching execution budget') ||
+        lastErrStr.includes('insufficient budget')
       ) {
         break
       }
@@ -480,6 +620,7 @@ interface ProcessSegmentOptions {
   depth?: number
   isFirstSegment?: boolean
   telemetry?: TelemetryContext
+  deadlineMs?: number
 }
 
 async function processSegmentWithAdaptiveBisection({
@@ -492,6 +633,7 @@ async function processSegmentWithAdaptiveBisection({
   depth = 0,
   isFirstSegment = false,
   telemetry,
+  deadlineMs,
 }: ProcessSegmentOptions): Promise<{
   pages: Array<{ page_number: number; text: string }>
   metadata?: {
@@ -519,6 +661,7 @@ async function processSegmentWithAdaptiveBisection({
       expectedPageCount: segment.pageCount,
       telemetry,
       isBisectionFallback: depth > 0,
+      deadlineMs,
     })
 
     const remappedPages = remapSegmentPagesToOriginal(
@@ -537,6 +680,10 @@ async function processSegmentWithAdaptiveBisection({
       },
     }
   } catch (err: unknown) {
+    if (err instanceof ContentFilterBlockedError) {
+      throw err
+    }
+
     const errStr = String(err instanceof Error ? err.message : err)
     const isTruncationOrIncomplete =
       err instanceof ExtractionIncompleteError ||
@@ -549,7 +696,8 @@ async function processSegmentWithAdaptiveBisection({
       errStr.toLowerCase().includes('timeout') ||
       errStr.toLowerCase().includes('timed out')
 
-    if ((isTruncationOrIncomplete || isTimeoutOrTransient) && segment.pageCount > 1 && depth < 2) {
+    const hasBisectionBudget = !deadlineMs || deadlineMs - Date.now() > 10_000
+    if ((isTruncationOrIncomplete || isTimeoutOrTransient) && hasBisectionBudget && segment.pageCount > 1 && depth < 2) {
       console.warn(
         `[DocumentAI] docId=${documentId} segment pages=${segment.pageStart}..${segment.pageEnd} hit extraction or token limit. Performing adaptive bisection (depth ${depth + 1})...`
       )
@@ -566,6 +714,7 @@ async function processSegmentWithAdaptiveBisection({
           depth: depth + 1,
           isFirstSegment: isFirstSegment && sub1.pageStart === 1,
           telemetry,
+          deadlineMs,
         })
 
         await new Promise((r) => setTimeout(r, 1000))
@@ -580,6 +729,7 @@ async function processSegmentWithAdaptiveBisection({
           depth: depth + 1,
           isFirstSegment: false,
           telemetry,
+          deadlineMs,
         })
 
         const combinedPages = [...res1.pages, ...res2.pages].sort((a, b) => a.page_number - b.page_number)
@@ -597,7 +747,8 @@ async function processSegmentWithAdaptiveBisection({
 export async function processDocument(
   documentId: string,
   preAcquiredToken?: string,
-  apiKeyOverride?: string
+  apiKeyOverride?: string,
+  options?: { isManualRetry?: boolean }
 ): Promise<boolean> {
   const doc = await getAuthoritativeDocument(documentId)
   if (!doc) {
@@ -621,30 +772,39 @@ export async function processDocument(
     }
     token = preAcquiredToken
   } else {
-    token = await acquireLock(documentId, authoritativeUserId)
+    token = await acquireLock(documentId, authoritativeUserId, options)
     if (!token) {
       console.log(`[DocumentAI] docId=${documentId} stage=acquire attempt=${currentAttempts + 1} status=lock_denied`)
       return false
     }
   }
 
-  const activeAttempt = preAcquiredToken ? currentAttempts : currentAttempts + 1
+  const activeAttempt =
+    doc.status === 'failed' || options?.isManualRetry
+      ? 1
+      : preAcquiredToken
+        ? currentAttempts
+        : currentAttempts + 1
   console.log(`[DocumentAI] docId=${documentId} stage=acquire attempt=${activeAttempt} status=acquired`)
 
-  const SERVERLESS_TIMEOUT_MS = 52_000
+  const SERVERLESS_TIMEOUT_MS = getExtractionTimeoutMs()
+  const wallTimeCutoffMs = Math.floor(SERVERLESS_TIMEOUT_MS * EXTRACTION_WALL_TIME_CUTOFF_RATIO)
   let timeoutTimer: NodeJS.Timeout | null = null
   let savedPagesCount = 0
   const timeoutPromise = new Promise<boolean>((_, reject) => {
     timeoutTimer = setTimeout(
       () =>
         reject(
-          new Error('Serverless processing timeout (52s reached). Operation halted before container termination.')
+          new Error(
+            `Serverless processing timeout (${Math.round(SERVERLESS_TIMEOUT_MS / 1000)}s reached). Operation halted before container termination.`
+          )
         ),
       SERVERLESS_TIMEOUT_MS
     )
   })
 
   const runStartedAt = Date.now()
+  const extractionDeadlineMs = runStartedAt + SERVERLESS_TIMEOUT_MS
   let ownerTier: BillingTier = 'free'
   try {
     ownerTier = await getServerUserTier({ id: authoritativeUserId })
@@ -888,8 +1048,8 @@ export async function processDocument(
         continue
       }
 
-      // Pause cleanly with saved checkpoints before hitting the 52s serverless deadline.
-      if (savedPagesCount > 0 && Date.now() - runStartedAt > 33_000) {
+      // Pause cleanly before hitting the serverless hard limit (preserve progress if pages saved, or retry cleanly if attempts remain).
+      if (Date.now() - runStartedAt > wallTimeCutoffMs && (savedPagesCount > 0 || activeAttempt < 3)) {
         console.log(
           `[DocumentAI] docId=${documentId} stage=wall_time_pause pagesSaved=${savedPagesCount}/${validatedPageCount} elapsedMs=${Date.now() - runStartedAt}`
         )
@@ -900,8 +1060,8 @@ export async function processDocument(
             status: 'processing',
             processing_locked_at: null,
             processing_token: null,
-            processing_stage: `paused_at_page_${savedPagesCount}`,
-            is_scanned: true,
+            processing_stage: savedPagesCount > 0 ? `paused_at_page_${savedPagesCount}` : 'retrying_after_timeout',
+            ...(savedPagesCount > 0 ? { is_scanned: true } : {}),
             updated_at: new Date().toISOString(),
           })
           .eq('id', documentId)
@@ -929,6 +1089,7 @@ export async function processDocument(
         depth: 0,
         isFirstSegment: segment.segmentIndex === 1,
         telemetry: pdfTelemetry,
+        deadlineMs: extractionDeadlineMs,
       })
 
       await saveSegmentPagesCheckpoint({
@@ -1070,8 +1231,8 @@ export async function processDocument(
     console.error(`[DocumentAI] docId=${documentId} stage=error attempt=${activeAttempt} status=failed detail:`, errorMsg.slice(0, 300))
 
     const isTimeout =
-      errorMsg.toLowerCase().includes('timeout') ||
-      errorMsg.toLowerCase().includes('timed out')
+      !(err instanceof ContentFilterBlockedError) &&
+      (errorMsg.toLowerCase().includes('timeout') || errorMsg.toLowerCase().includes('timed out'))
 
     if (isTimeout && (savedPagesCount > 0 || activeAttempt < 3)) {
       console.warn(

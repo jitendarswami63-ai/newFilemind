@@ -739,7 +739,8 @@ processingRegistry.register('default', genericProcessor)
 export async function processUniversalFile(
   documentId: string,
   preAcquiredToken?: string,
-  apiKeyOverride?: string
+  apiKeyOverride?: string,
+  options?: { isManualRetry?: boolean }
 ): Promise<boolean> {
   const admin = createAdminClient()
 
@@ -805,7 +806,7 @@ export async function processUniversalFile(
 
   // Delegate PDFs directly so processPdfDocument manages its own checkpoint-pause timeout and clears it before vector indexing.
   if (format.extension.toLowerCase() === 'pdf' || format.mimeType === 'application/pdf') {
-    return await processPdfDocument(documentId, preAcquiredToken, effectiveByok)
+    return await processPdfDocument(documentId, preAcquiredToken, effectiveByok, options)
   }
 
   await broadcastJobStatusChange({
@@ -816,11 +817,11 @@ export async function processUniversalFile(
     detail: format.label,
   })
 
-  const SERVERLESS_TIMEOUT_MS = 50_000
+  const SERVERLESS_TIMEOUT_MS = process.env.VERCEL === '1' ? 42_000 : 50_000
   let timeoutTimer: NodeJS.Timeout | null = null
   const timeoutPromise = new Promise<boolean>((_, reject) => {
     timeoutTimer = setTimeout(
-      () => reject(new Error('Serverless execution timeout (50s reached). Operation halted before container kill.')),
+      () => reject(new Error(`Serverless execution timeout (${SERVERLESS_TIMEOUT_MS / 1000}s reached). Operation halted before container kill.`)),
       SERVERLESS_TIMEOUT_MS
     )
   })

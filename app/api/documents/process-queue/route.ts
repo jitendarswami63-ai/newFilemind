@@ -9,6 +9,7 @@ import { reconcileUserAiQuota, reserveUserAiQuota } from '@/lib/ai/telemetry/quo
 import { storageService } from '@/lib/storage/storage-service'
 import { detectFileFormat } from '@/lib/files/file-types'
 import { PDFDocument } from 'pdf-lib'
+import { findNextRecoverableDocument, getServiceRoleClient } from '@/lib/ai/service-role-worker'
 import { createClient as createSupabaseAdminClient } from '@supabase/supabase-js'
 
 export const maxDuration = 60
@@ -145,10 +146,20 @@ export async function POST(request: Request) {
         })
       }
 
+      const { data: latestDoc } = await supabase
+        .from('documents')
+        .select('status, error_message')
+        .eq('id', doc.id)
+        .eq('user_id', user.id)
+        .maybeSingle()
+
+      const effectiveStatus = latestDoc?.status || (raceResult ? 'completed' : 'failed')
       return NextResponse.json({
-        success: raceResult,
+        success: effectiveStatus === 'completed' || effectiveStatus === 'processing',
         documentId: doc.id,
-        status: raceResult ? 'completed' : 'failed',
+        status: effectiveStatus,
+        ...(effectiveStatus === 'processing' ? { scheduled: true } : {}),
+        ...(latestDoc?.error_message ? { error: latestDoc.error_message } : {}),
       })
     } catch (procErr) {
       console.error('[ProcessQueue] Processing error:', procErr)
@@ -167,32 +178,33 @@ export async function POST(request: Request) {
     p_user_id: user.id,
   })
 
-  if (claimError) {
-    const { data: fallbackDoc } = await supabase
-      .from('documents')
-      .select('id')
-      .eq('user_id', user.id)
-      .eq('status', 'pending')
-      .order('created_at', { ascending: true })
-      .limit(1)
-      .single()
+  const claimedDoc =
+    !claimError && Array.isArray(claimedDocs) && claimedDocs.length > 0
+      ? claimedDocs[0]
+      : !claimError
+        ? claimedDocs
+        : null
 
-    if (!fallbackDoc) {
+  if (!claimedDoc || !claimedDoc.document_id) {
+    const recoverable = await findNextRecoverableDocument(user.id)
+    if (!recoverable) {
       return NextResponse.json({ success: true, processed: false, reason: 'empty_queue' })
     }
 
-    const processed = await processUniversalFile(fallbackDoc.id, undefined, byokApiKey)
+    const adminClient = getServiceRoleClient()
+    const processed = await processUniversalFile(recoverable.id, undefined, byokApiKey)
+    const { data: latestDoc } = await adminClient
+      .from('documents')
+      .select('status')
+      .eq('id', recoverable.id)
+      .maybeSingle()
+
     return NextResponse.json({
-      success: processed,
-      documentId: fallbackDoc.id,
+      success: processed || latestDoc?.status === 'processing',
+      documentId: recoverable.id,
+      status: latestDoc?.status || (processed ? 'completed' : 'failed'),
       processed: true,
     })
-  }
-
-  const claimedDoc = Array.isArray(claimedDocs) && claimedDocs.length > 0 ? claimedDocs[0] : claimedDocs
-
-  if (!claimedDoc || !claimedDoc.document_id) {
-    return NextResponse.json({ success: true, processed: false, reason: 'empty_queue' })
   }
 
   try {

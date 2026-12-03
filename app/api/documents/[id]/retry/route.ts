@@ -202,8 +202,24 @@ export async function POST(
     tier: entitlements.tier,
   })
 
+  const { getServiceRoleClient } = await import('@/lib/ai/service-role-worker')
+  const adminClient = getServiceRoleClient()
+  await adminClient
+    .from('documents')
+    .update({
+      status: 'pending',
+      processing_stage: 'starting',
+      processing_attempts: 0,
+      processing_locked_at: null,
+      processing_token: null,
+      error_message: null,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', id)
+    .eq('user_id', user.id)
+
   after(async () => {
-    await processUniversalFile(id, undefined, byokApiKey)
+    await processUniversalFile(id, undefined, byokApiKey, { isManualRetry: true })
   })
 
   return NextResponse.json({

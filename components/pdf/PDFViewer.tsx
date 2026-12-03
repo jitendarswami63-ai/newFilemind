@@ -11,6 +11,13 @@ import {
   isIndexingLockExpired,
   shouldAutoResumeIndexing,
 } from '@/lib/ai/indexing-budget'
+import {
+  EXTRACTION_AUTO_RESUME_GAP_MS,
+  getPausedCheckpointPageCount,
+  isExtractionStalledForUi,
+  isPausedCheckpointStage,
+  shouldAutoResumeExtraction,
+} from '@/lib/ai/extraction-budget'
 
 interface PDFViewerProps {
   documentId: string
@@ -45,6 +52,8 @@ export function PDFViewer({
   const [docCategory, setDocCategory] = useState<string | null>(initialCategory || null)
   const [tags, setTags] = useState<string[]>(initialTags || [])
   const [processingLockedAt, setProcessingLockedAt] = useState<string | null>(initialLockedAt || null)
+  const [processingUpdatedAt, setProcessingUpdatedAt] = useState<string | null>(null)
+  const [processingStage, setProcessingStage] = useState<string | null>(null)
 
   const [signedUrl, setSignedUrl] = useState<string | null>(null)
   const [loading, setLoading] = useState(initialStatus === 'completed')
@@ -132,19 +141,28 @@ export function PDFViewer({
   }, [status])
 
   useEffect(() => {
-    if (status !== 'processing' || !processingLockedAt) {
+    if (status !== 'processing') {
       return
     }
 
     const checkStale = () => {
-      const lockTime = new Date(processingLockedAt).getTime()
-      setIsStaleLock(Date.now() - lockTime > 2 * 60 * 1000)
+      setIsStaleLock(
+        isExtractionStalledForUi({
+          status,
+          processingStage,
+          processingLockedAt,
+          updatedAt: processingUpdatedAt,
+        })
+      )
     }
 
-    checkStale()
+    const initTimer = setTimeout(checkStale, 0)
     const timer = setInterval(checkStale, 10000)
-    return () => clearInterval(timer)
-  }, [status, processingLockedAt])
+    return () => {
+      clearTimeout(initTimer)
+      clearInterval(timer)
+    }
+  }, [status, processingLockedAt, processingUpdatedAt, processingStage])
 
   useEffect(() => {
     if (status === 'completed') {
@@ -185,17 +203,32 @@ export function PDFViewer({
         if (data.doc_category) setDocCategory(data.doc_category)
         if (data.tags) setTags(data.tags)
         if ('processing_locked_at' in data) setProcessingLockedAt(data.processing_locked_at ?? null)
+        if ('updated_at' in data) setProcessingUpdatedAt(data.updated_at ?? null)
+        if ('processing_stage' in data) setProcessingStage(data.processing_stage ?? null)
 
         const nowMs = Date.now()
+        setIsStaleLock(
+          isExtractionStalledForUi({
+            status: data.status,
+            processingStage: data.processing_stage,
+            processingLockedAt: data.processing_locked_at,
+            updatedAt: data.updated_at,
+            nowMs,
+          })
+        )
 
-        const lockAgeMs = data.processing_locked_at
-          ? nowMs - new Date(data.processing_locked_at).getTime()
-          : Infinity
-        const shouldAutoResume =
-          data.status === 'pending' ||
-          (data.status === 'processing' && (!data.processing_locked_at || lockAgeMs > 2 * 60 * 1000))
+        const maxAutoResumes = isPausedCheckpointStage(data.processing_stage) ? 15 : 4
+        const shouldAutoResume = shouldAutoResumeExtraction({
+          status: data.status,
+          processingStage: data.processing_stage,
+          processingAttempts: data.processing_attempts,
+          processingLockedAt: data.processing_locked_at,
+          createdAt: data.created_at,
+          updatedAt: data.updated_at,
+          nowMs,
+        })
 
-        if (shouldAutoResume && autoResumeCount < 10 && nowMs - lastResumeTriggerAt > 15_000) {
+        if (shouldAutoResume && autoResumeCount < maxAutoResumes && nowMs - lastResumeTriggerAt > EXTRACTION_AUTO_RESUME_GAP_MS) {
           lastResumeTriggerAt = nowMs
           autoResumeCount++
           fetch('/api/documents/process-queue', {
@@ -355,7 +388,13 @@ export function PDFViewer({
           </span>
         </div>
 
-        <h3 className="text-lg font-bold text-[#292720] mb-1.5">Analyzing document...</h3>
+        <h3 className="text-lg font-bold text-[#292720] mb-1.5">
+          {getPausedCheckpointPageCount(processingStage)
+            ? `Resuming analysis (${getPausedCheckpointPageCount(processingStage)} pages saved)...`
+            : processingStage === 'retrying_after_timeout'
+              ? 'Retrying document analysis...'
+              : 'Analyzing document...'}
+        </h3>
         <p className="text-xs sm:text-sm text-[#777064] max-w-md mb-6 leading-relaxed">
           AI is extracting text, synthesizing metadata, and building vector index.
         </p>

@@ -30,6 +30,9 @@ export interface DocumentItem {
   filename: string
   status: DocumentStatus
   processing_stage?: string | null
+  processing_locked_at?: string | null
+  processing_attempts?: number | null
+  error_message?: string | null
   embedding_status?: 'pending' | 'processing' | 'completed' | 'failed' | null
   embedding_locked_at?: string | null
   embedding_error?: string | null

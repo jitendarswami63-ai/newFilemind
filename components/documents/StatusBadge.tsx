@@ -1,6 +1,7 @@
 import React from 'react'
 import { Loader2 } from 'lucide-react'
 import type { DocumentStatus } from '@/types'
+import { getPausedCheckpointPageCount } from '@/lib/ai/extraction-budget'
 
 export type { DocumentStatus }
 
@@ -8,14 +9,26 @@ interface StatusBadgeProps {
   status: DocumentStatus
   embeddingStatus?: 'pending' | 'processing' | 'completed' | 'failed' | null
   processingStage?: string | null
+  isStalled?: boolean
 }
 
-export const StatusBadge = React.memo(function StatusBadge({ status, embeddingStatus, processingStage }: StatusBadgeProps) {
+export const StatusBadge = React.memo(function StatusBadge({
+  status,
+  embeddingStatus,
+  processingStage,
+  isStalled = false,
+}: StatusBadgeProps) {
   const isIndexingFailed = status === 'completed' && embeddingStatus === 'failed'
   const isIndexingProcessing = status === 'completed' && (embeddingStatus === 'processing' || embeddingStatus === 'pending')
+  const isExtractionStalled = status === 'processing' && isStalled
 
+  const pausedPages = getPausedCheckpointPageCount(processingStage)
   let processingLabel = 'Analyzing document...'
-  if (processingStage === 'extracting') {
+  if (pausedPages) {
+    processingLabel = `Resuming (${pausedPages} pages)...`
+  } else if (processingStage === 'retrying_after_timeout') {
+    processingLabel = 'Retrying analysis...'
+  } else if (processingStage === 'extracting') {
     processingLabel = 'Extracting content...'
   } else if (processingStage === 'analyzing' || processingStage?.includes('segment')) {
     processingLabel = 'AI analyzing document...'
@@ -35,6 +48,12 @@ export const StatusBadge = React.memo(function StatusBadge({ status, embeddingSt
       className: 'bg-[#FAF5EC] text-[#9C7D47] border-[#E5DED1]',
       dotColor: '',
       isSpinning: true,
+    },
+    extraction_stalled: {
+      label: 'Analysis Stalled',
+      className: 'bg-[#FEF8EC] text-[#B45309] border-[#FDE68A]',
+      dotColor: 'bg-[#D97706]',
+      isSpinning: false,
     },
     completed: {
       label: 'Ready',
@@ -67,6 +86,8 @@ export const StatusBadge = React.memo(function StatusBadge({ status, embeddingSt
     configKey = 'indexing_failed'
   } else if (isIndexingProcessing) {
     configKey = 'indexing_processing'
+  } else if (isExtractionStalled) {
+    configKey = 'extraction_stalled'
   }
 
   const current = configs[configKey] || configs.pending

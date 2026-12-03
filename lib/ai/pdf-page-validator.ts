@@ -97,6 +97,18 @@ export function categorizeDocumentError(
     return 'Failed to retrieve document from storage.'
   }
 
+  if (msgLower.includes('recitation')) {
+    return 'AI recitation filter blocked verbatim extraction for this document.'
+  }
+
+  if (
+    msgLower.includes('safety filter') ||
+    msgLower.includes('prohibited_content') ||
+    msgLower.includes('content safety')
+  ) {
+    return 'AI content safety filter blocked automated extraction for this document.'
+  }
+
   if (
     msgLower.includes('files api') ||
     msgLower.includes('gemini') ||

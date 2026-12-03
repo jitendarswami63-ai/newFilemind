@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server'
 import crypto from 'node:crypto'
-import { getServiceRoleClient } from '@/lib/ai/service-role-worker'
+import { findNextRecoverableDocument, getServiceRoleClient } from '@/lib/ai/service-role-worker'
 import { indexDocument } from '@/lib/ai/index-document'
 import {
   STALE_INDEXING_LOCK_MS,
@@ -67,15 +67,30 @@ async function handleCronWorker(request: Request) {
         'claim_next_system_pending_document'
       )
 
-      if (claimError) {
-        console.error('[CronWorker] Error invoking claim_next_system_pending_document:', claimError)
-        break
-      }
-
-      const claimedDoc = Array.isArray(claimedDocs) && claimedDocs.length > 0 ? claimedDocs[0] : claimedDocs
+      const claimedDoc =
+        !claimError && Array.isArray(claimedDocs) && claimedDocs.length > 0
+          ? claimedDocs[0]
+          : !claimError
+            ? claimedDocs
+            : null
 
       if (!claimedDoc || !claimedDoc.document_id) {
-        break
+        if (claimError) {
+          console.error('[CronWorker] Error invoking claim_next_system_pending_document:', claimError)
+        }
+        const recoverable = await findNextRecoverableDocument()
+        if (!recoverable) {
+          break
+        }
+        const docStartTime = Date.now()
+        console.log(`[CronWorker] Reclaiming recoverable document ${recoverable.id} for user ${recoverable.user_id}`)
+        const processed = await processUniversalFile(recoverable.id)
+        results.push({
+          documentId: recoverable.id,
+          success: processed,
+          durationMs: Date.now() - docStartTime,
+        })
+        continue
       }
 
       const docStartTime = Date.now()

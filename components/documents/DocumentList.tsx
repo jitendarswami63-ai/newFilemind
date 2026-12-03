@@ -8,6 +8,11 @@ import {
   shouldAutoResumeIndexing,
 } from '@/lib/ai/indexing-budget'
 import {
+  EXTRACTION_AUTO_RESUME_GAP_MS,
+  isPausedCheckpointStage,
+  shouldAutoResumeExtraction,
+} from '@/lib/ai/extraction-budget'
+import {
   FileQuestion,
   UploadCloud,
   RefreshCw,
@@ -58,9 +63,12 @@ export function DocumentList() {
   const [sortOrder, setSortOrder] = useState<'desc' | 'asc'>('desc')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
+  const [nowMs, setNowMs] = useState<number>(0)
   const [, startTransition] = useTransition()
 
   const limit = 12
+  const lastExtractionResumeRef = useRef<Record<string, number>>({})
+  const extractionResumeCountRef = useRef<Record<string, number>>({})
 
   useEffect(() => {
     const handler = setTimeout(() => {
@@ -99,6 +107,8 @@ export function DocumentList() {
       }
 
       const data = await response.json()
+      const currentMs = Date.now()
+      setNowMs(currentMs)
 
       if (data && typeof data === 'object' && Array.isArray(data.documents)) {
         setDocuments(data.documents)
@@ -178,38 +188,85 @@ export function DocumentList() {
     docsRef.current = documents
   }, [hasActiveJobs, documents])
 
+  const triggerPendingRecovery = useCallback((docsList: DocumentItem[], tickMs: number) => {
+    let extractionDispatched = 0
+
+    for (const d of docsList) {
+      if (
+        extractionDispatched < 2 &&
+        shouldAutoResumeExtraction({
+          status: d.status,
+          processingStage: d.processing_stage,
+          processingAttempts: d.processing_attempts,
+          processingLockedAt: d.processing_locked_at,
+          createdAt: d.created_at,
+          updatedAt: d.updated_at,
+          nowMs: tickMs,
+        })
+      ) {
+        const maxSessionTriggers = isPausedCheckpointStage(d.processing_stage) ? 15 : 4
+        const triggerCount = extractionResumeCountRef.current[d.id] || 0
+        const lastTriggered = lastExtractionResumeRef.current[d.id] || 0
+
+        if (triggerCount < maxSessionTriggers && tickMs - lastTriggered >= EXTRACTION_AUTO_RESUME_GAP_MS) {
+          lastExtractionResumeRef.current[d.id] = tickMs
+          extractionResumeCountRef.current[d.id] = triggerCount + 1
+          extractionDispatched++
+          fetch('/api/documents/process-queue', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ documentId: d.id }),
+          })
+            .catch(() => {})
+            .finally(() => {
+              fetchRef.current(true)
+            })
+        }
+      }
+
+      if (
+        shouldAutoResumeIndexing({
+          status: d.status,
+          embeddingStatus: d.embedding_status,
+          embeddingLockedAt: d.embedding_locked_at,
+          embeddingError: d.embedding_error,
+          updatedAt: d.updated_at,
+          nowMs: tickMs,
+        })
+      ) {
+        const { requiredGapMs } = getIndexingCooldownRequirement(d.embedding_error)
+        const lastTriggered = lastEmbeddingResumeRef.current[d.id] || 0
+        if (tickMs - lastTriggered >= requiredGapMs) {
+          lastEmbeddingResumeRef.current[d.id] = tickMs
+          fetch(`/api/documents/${d.id}/reindex?resume=true`, { method: 'POST' }).catch(() => {})
+        }
+      }
+    }
+  }, [])
+
   useEffect(() => {
     if (!hasActiveJobs) return
+
+    const kickTimer = setTimeout(() => {
+      const tickMs = Date.now()
+      setNowMs(tickMs)
+      triggerPendingRecovery(docsRef.current, tickMs)
+    }, 500)
 
     const timer = setInterval(() => {
       if (hasActiveJobsRef.current) {
         fetchRef.current(true)
-
-        const nowMs = Date.now()
-        for (const d of docsRef.current) {
-          if (
-            shouldAutoResumeIndexing({
-              status: d.status,
-              embeddingStatus: d.embedding_status,
-              embeddingLockedAt: d.embedding_locked_at,
-              embeddingError: d.embedding_error,
-              updatedAt: d.updated_at,
-              nowMs,
-            })
-          ) {
-            const { requiredGapMs } = getIndexingCooldownRequirement(d.embedding_error)
-            const lastTriggered = lastEmbeddingResumeRef.current[d.id] || 0
-            if (nowMs - lastTriggered >= requiredGapMs) {
-              lastEmbeddingResumeRef.current[d.id] = nowMs
-              fetch(`/api/documents/${d.id}/reindex?resume=true`, { method: 'POST' }).catch(() => {})
-            }
-          }
-        }
+        const tickMs = Date.now()
+        setNowMs(tickMs)
+        triggerPendingRecovery(docsRef.current, tickMs)
       }
     }, 3000)
 
-    return () => clearInterval(timer)
-  }, [hasActiveJobs])
+    return () => {
+      clearTimeout(kickTimer)
+      clearInterval(timer)
+    }
+  }, [hasActiveJobs, triggerPendingRecovery])
 
   const handleDeleted = (id: string) => {
     setDocuments((prev) => prev.filter((doc) => doc.id !== id))
@@ -434,7 +491,15 @@ export function DocumentList() {
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 w-full">
           {documents.map((doc) => (
-            <DocumentCard key={doc.id} document={doc} onDeleted={handleDeleted} />
+            <DocumentCard
+              key={doc.id}
+              document={doc}
+              nowMs={nowMs}
+              onDeleted={handleDeleted}
+              onRetried={() => {
+                void fetchRef.current(true)
+              }}
+            />
           ))}
         </div>
       )}

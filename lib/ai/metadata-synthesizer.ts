@@ -239,6 +239,9 @@ async function generateStructuredJsonWithTelemetry<T>({
       const durationMs = Date.now() - attemptStart
       const usage = extractGeminiUsageMetadata(response, { operationType: 'generate' })
       const rawJson = response?.text?.trim()
+      const finishReason = (
+        response as { candidates?: Array<{ finishReason?: string }> } | null | undefined
+      )?.candidates?.[0]?.finishReason
 
       if (rawJson) {
         const parsed = JSON.parse(rawJson) as T
@@ -263,6 +266,13 @@ async function generateStructuredJsonWithTelemetry<T>({
         return parsed
       }
 
+      const errorCode =
+        finishReason === 'RECITATION'
+          ? 'RECITATION_BLOCKED'
+          : finishReason
+            ? `FILTER_${finishReason}`
+            : 'EMPTY_JSON_RESPONSE'
+
       await recordAiAttempt({
         requestId,
         attemptNumber,
@@ -280,9 +290,70 @@ async function generateStructuredJsonWithTelemetry<T>({
         requestStatus: 'failed',
         usage,
         durationMs,
-        errorCode: 'EMPTY_JSON_RESPONSE',
-        errorSummary: `Gemini model ${model} returned empty JSON output.`,
+        errorCode,
+        errorSummary: finishReason
+          ? `Gemini model ${model} returned empty output (finishReason=${finishReason}).`
+          : `Gemini model ${model} returned empty JSON output.`,
       })
+
+      if (finishReason === 'RECITATION' && (!totalBudgetMs || Date.now() - startedAt < totalBudgetMs - 5_000)) {
+        const paraphraseStart = Date.now()
+        try {
+          const paraphraseContents = contents.map((item, idx) =>
+            idx === contents.length - 1 && typeof item.text === 'string'
+              ? {
+                  ...item,
+                  text: `${item.text}\n\nIMPORTANT: Avoid copying printed or copyrighted prose verbatim. Summarize all visible topics, codes, headings, and facts cleanly in original wording matching the JSON schema.`,
+                }
+              : item
+          )
+          const pRes = await Promise.race([
+            geminiClient.models.generateContent({
+              model,
+              contents: paraphraseContents,
+              config: {
+                systemInstruction,
+                responseMimeType: 'application/json',
+                responseSchema,
+                temperature: 0.4,
+              },
+            }),
+            new Promise<never>((_, reject) =>
+              setTimeout(() => reject(new Error(`${feature} paraphrase retry timeout`)), Math.min(perModelTimeoutMs, 12_000))
+            ),
+          ])
+          const pJson = pRes?.text?.trim()
+          if (pJson) {
+            const pParsed = JSON.parse(pJson) as T
+            await recordAiAttempt({
+              requestId,
+              attemptNumber: attemptNumber + 100,
+              userId: telemetry?.userId,
+              documentId: telemetry?.documentId,
+              billingTier: telemetry?.billingTier,
+              provider: 'gemini',
+              requestedModel,
+              actualModel: model,
+              feature: telemetry?.feature || feature,
+              operationType: 'generate_content_structured',
+              triggerSource: telemetry?.triggerSource || 'ingestion',
+              isFallback: true,
+              isByok: Boolean(telemetry?.isByok),
+              requestStatus: 'completed',
+              usage: extractGeminiUsageMetadata(pRes, { operationType: 'generate' }),
+              durationMs: Date.now() - paraphraseStart,
+            })
+            return pParsed
+          }
+        } catch (pErr) {
+          console.warn(`[MetadataSynthesizer] Paraphrase retry after RECITATION failed on ${model}:`, pErr)
+        }
+        break
+      }
+
+      if (finishReason === 'SAFETY' || finishReason === 'PROHIBITED_CONTENT' || finishReason === 'BLOCKLIST') {
+        break
+      }
     } catch (err: unknown) {
       const durationMs = Date.now() - attemptStart
       const classified = classifyProviderError(err)
@@ -417,7 +488,8 @@ export async function analyzeImageWithGemini({
     systemInstruction:
       'You are an authoritative vision and document OCR intelligence model. Output strictly valid JSON matching the schema.',
     responseSchema: IMAGE_AI_RESPONSE_SCHEMA,
-    perModelTimeoutMs: 18_000,
+    perModelTimeoutMs: 14_000,
+    totalBudgetMs: 36_000,
     feature: 'image_ocr_analysis',
     telemetry,
   })
