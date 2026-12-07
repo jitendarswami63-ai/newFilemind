@@ -62,16 +62,65 @@ export function isIndexingLockExpired(
   return nowMs - parsed >= staleMs
 }
 
+export function isFreeTierStorageDocument(params: {
+  tags?: string[] | null
+  extractedData?: Record<string, unknown> | null
+}): boolean {
+  if (Array.isArray(params.tags) && params.tags.some((t) => t === 'Free Tier')) {
+    return true
+  }
+  const notice = params.extractedData?.notice
+  return typeof notice === 'string' && notice.toLowerCase().includes('free tier storage')
+}
+
+export function getAdminDocumentStatusDisplay(params: {
+  status?: string | null
+  embeddingStatus?: string | null
+  tags?: string[] | null
+  extractedData?: Record<string, unknown> | null
+}): {
+  label: string
+  tone: 'success' | 'warning' | 'danger' | 'neutral'
+} {
+  if (params.status === 'failed') {
+    return { label: 'Failed', tone: 'danger' }
+  }
+  if (params.status === 'pending' || params.status === 'processing') {
+    return { label: params.status === 'pending' ? 'Queued' : 'Processing', tone: 'warning' }
+  }
+  if (isFreeTierStorageDocument({ tags: params.tags, extractedData: params.extractedData })) {
+    return { label: 'Stored (Free Tier · No AI)', tone: 'neutral' }
+  }
+  if (params.embeddingStatus === 'completed') {
+    return { label: 'Completed · AI Indexed', tone: 'success' }
+  }
+  if (params.embeddingStatus === 'failed') {
+    return { label: 'Completed · Embedding Failed', tone: 'danger' }
+  }
+  if (params.embeddingStatus === 'processing') {
+    return { label: 'Completed · Embedding In Progress', tone: 'warning' }
+  }
+  if (params.embeddingStatus === 'pending') {
+    return { label: 'Completed · Embedding Queued', tone: 'warning' }
+  }
+  return { label: params.status || 'completed', tone: 'neutral' }
+}
+
 export function shouldAutoResumeIndexing(params: {
   status?: string | null
   embeddingStatus?: string | null
   embeddingLockedAt?: string | null
   embeddingError?: string | null
   updatedAt?: string | null
+  tags?: string[] | null
+  extractedData?: Record<string, unknown> | null
   nowMs?: number
 }): boolean {
   const nowMs = params.nowMs ?? Date.now()
   if (params.status !== 'completed') return false
+  if (isFreeTierStorageDocument({ tags: params.tags, extractedData: params.extractedData })) {
+    return false
+  }
   if (params.embeddingStatus !== 'pending' && params.embeddingStatus !== 'processing') {
     return false
   }

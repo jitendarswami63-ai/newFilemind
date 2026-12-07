@@ -140,6 +140,8 @@ export const DocumentCard = React.memo(function DocumentCard({
               embeddingStatus={document.embedding_status}
               processingStage={document.processing_stage}
               isStalled={isStalled}
+              tags={document.tags}
+              extractedData={document.extracted_data}
             />
 
             {canRetry && (

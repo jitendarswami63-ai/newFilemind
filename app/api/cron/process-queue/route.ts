@@ -5,6 +5,7 @@ import { indexDocument } from '@/lib/ai/index-document'
 import {
   STALE_INDEXING_LOCK_MS,
   getIndexingCooldownRequirement,
+  isFreeTierStorageDocument,
 } from '@/lib/ai/indexing-budget'
 import { processUniversalFile } from '@/lib/files/processing-engine'
 
@@ -115,16 +116,19 @@ async function handleCronWorker(request: Request) {
 
       const { data: stalledEmbeddings } = await serviceClient
         .from('documents')
-        .select('id, user_id, embedding_status, embedding_locked_at, embedding_error, updated_at')
+        .select('id, user_id, embedding_status, embedding_locked_at, embedding_error, updated_at, tags, extracted_data')
         .eq('status', 'completed')
         .in('embedding_status', ['pending', 'processing'])
         .or(`embedding_locked_at.is.null,embedding_locked_at.lt.${staleLockIso}`)
         .lt('updated_at', threeSecAgoIso)
         .order('updated_at', { ascending: true })
-        .limit(5)
+        .limit(25)
 
       const nowMs = Date.now()
       const targetDoc = (stalledEmbeddings || []).find((row) => {
+        if (isFreeTierStorageDocument({ tags: row.tags, extractedData: row.extracted_data })) {
+          return false
+        }
         if (row.embedding_status === 'pending') return true
         const { needsRateCooldown, requiredGapMs } = getIndexingCooldownRequirement(row.embedding_error)
         if (!needsRateCooldown) return true

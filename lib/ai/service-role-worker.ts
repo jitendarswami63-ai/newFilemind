@@ -594,7 +594,7 @@ export async function acquireIndexingLock(
     .eq('id', documentId)
     .eq('user_id', authoritativeUserId)
     .eq('status', 'completed')
-    .eq('embedding_status', 'processing')
+    .in('embedding_status', ['pending', 'processing'])
     .or(`embedding_locked_at.is.null,embedding_locked_at.lt.${staleLockIso}`)
     .select('embedding_token')
     .maybeSingle()

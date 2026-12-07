@@ -251,6 +251,7 @@ async function shouldRunPageFallbackSearch(
       .select('id')
       .eq('status', 'completed')
       .neq('embedding_status', 'completed')
+      .not('tags', 'cs', '{"Free Tier"}')
       .limit(1)
 
     return Array.isArray(unindexedDocs) && unindexedDocs.length > 0

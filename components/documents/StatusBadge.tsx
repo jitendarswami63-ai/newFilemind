@@ -2,6 +2,7 @@ import React from 'react'
 import { Loader2 } from 'lucide-react'
 import type { DocumentStatus } from '@/types'
 import { getPausedCheckpointPageCount } from '@/lib/ai/extraction-budget'
+import { isFreeTierStorageDocument } from '@/lib/ai/indexing-budget'
 
 export type { DocumentStatus }
 
@@ -10,6 +11,8 @@ interface StatusBadgeProps {
   embeddingStatus?: 'pending' | 'processing' | 'completed' | 'failed' | null
   processingStage?: string | null
   isStalled?: boolean
+  tags?: string[] | null
+  extractedData?: Record<string, unknown> | null
 }
 
 export const StatusBadge = React.memo(function StatusBadge({
@@ -17,9 +20,17 @@ export const StatusBadge = React.memo(function StatusBadge({
   embeddingStatus,
   processingStage,
   isStalled = false,
+  tags,
+  extractedData,
 }: StatusBadgeProps) {
-  const isIndexingFailed = status === 'completed' && embeddingStatus === 'failed'
-  const isIndexingProcessing = status === 'completed' && (embeddingStatus === 'processing' || embeddingStatus === 'pending')
+  const isFreeTierStorage =
+    status === 'completed' &&
+    isFreeTierStorageDocument({ tags, extractedData })
+  const isIndexingFailed = !isFreeTierStorage && status === 'completed' && embeddingStatus === 'failed'
+  const isIndexingProcessing =
+    !isFreeTierStorage &&
+    status === 'completed' &&
+    (embeddingStatus === 'processing' || embeddingStatus === 'pending')
   const isExtractionStalled = status === 'processing' && isStalled
 
   const pausedPages = getPausedCheckpointPageCount(processingStage)
@@ -61,6 +72,12 @@ export const StatusBadge = React.memo(function StatusBadge({
       dotColor: 'bg-[#1E7E34]',
       isSpinning: false,
     },
+    free_tier_stored: {
+      label: 'Free Tier · Stored',
+      className: 'bg-[#FAF5EC] text-[#777064] border-[#E5DED1]',
+      dotColor: 'bg-[#1E7E34]',
+      isSpinning: false,
+    },
     indexing_processing: {
       label: 'Generating embeddings...',
       className: 'bg-[#FAF5EC] text-[#856837] border-[#E5DED1]',
@@ -82,7 +99,9 @@ export const StatusBadge = React.memo(function StatusBadge({
   }
 
   let configKey: keyof typeof configs = status
-  if (isIndexingFailed) {
+  if (isFreeTierStorage) {
+    configKey = 'free_tier_stored'
+  } else if (isIndexingFailed) {
     configKey = 'indexing_failed'
   } else if (isIndexingProcessing) {
     configKey = 'indexing_processing'

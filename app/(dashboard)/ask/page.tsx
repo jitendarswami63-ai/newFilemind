@@ -39,11 +39,13 @@ import { VaultMfaUnlockChallenge } from '@/components/auth/VaultMfaUnlockChallen
 import { ProBadge } from '@/components/ui/ProBadge'
 import { useUserPlan } from '@/lib/subscription/plan'
 import { useUpgradeModal } from '@/components/subscription/UpgradeModalContext'
+import { isFreeTierStorageDocument } from '@/lib/ai/indexing-budget'
 
 interface UserDocItem {
   id: string
   filename: string
   embedding_status?: string | null
+  is_free_tier_storage?: boolean
 }
 
 function normalizeDocName(name: string): string {
@@ -435,11 +437,23 @@ export default function AskAiPage() {
           if (Array.isArray(data.documents)) {
             const completed: UserDocItem[] = data.documents
               .filter((d: { status: string }) => d.status === 'completed')
-              .map((d: { id: string; filename: string; embedding_status?: string | null }) => ({
-                id: d.id,
-                filename: d.filename,
-                embedding_status: d.embedding_status,
-              }))
+              .map(
+                (d: {
+                  id: string
+                  filename: string
+                  embedding_status?: string | null
+                  tags?: string[] | null
+                  extracted_data?: Record<string, unknown> | null
+                }) => ({
+                  id: d.id,
+                  filename: d.filename,
+                  embedding_status: d.embedding_status,
+                  is_free_tier_storage: isFreeTierStorageDocument({
+                    tags: d.tags,
+                    extractedData: d.extracted_data,
+                  }),
+                })
+              )
             setUserDocs(completed)
 
             if (initialDocId) {
@@ -903,11 +917,13 @@ export default function AskAiPage() {
                 {userDocs.map((doc) => (
                   <option key={doc.id} value={doc.id}>
                     {doc.filename}{' '}
-                    {doc.embedding_status === 'completed'
-                      ? ''
-                      : doc.embedding_status === 'failed'
-                        ? '(Page Search Only)'
-                        : '(Indexing...)'}
+                    {doc.is_free_tier_storage
+                      ? '(Free Tier Storage)'
+                      : doc.embedding_status === 'completed'
+                        ? ''
+                        : doc.embedding_status === 'failed'
+                          ? '(Page Search Only)'
+                          : '(Indexing...)'}
                   </option>
                 ))}
               </select>
@@ -1284,11 +1300,23 @@ export default function AskAiPage() {
                       if (Array.isArray(data.documents)) {
                         const completed: UserDocItem[] = data.documents
                           .filter((d: { status: string }) => d.status === 'completed')
-                          .map((d: { id: string; filename: string; embedding_status?: string | null }) => ({
-                            id: d.id,
-                            filename: d.filename,
-                            embedding_status: d.embedding_status,
-                          }))
+                          .map(
+                            (d: {
+                              id: string
+                              filename: string
+                              embedding_status?: string | null
+                              tags?: string[] | null
+                              extracted_data?: Record<string, unknown> | null
+                            }) => ({
+                              id: d.id,
+                              filename: d.filename,
+                              embedding_status: d.embedding_status,
+                              is_free_tier_storage: isFreeTierStorageDocument({
+                                tags: d.tags,
+                                extractedData: d.extracted_data,
+                              }),
+                            })
+                          )
                         setUserDocs(completed)
                       }
                     }

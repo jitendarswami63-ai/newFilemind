@@ -330,6 +330,8 @@ export async function POST(request: Request) {
 
         const freeUpdatePayload = {
           status: 'completed',
+          embedding_status: 'completed',
+          embedding_error: null,
           page_count: pageCount,
           doc_category: detectedFormat.category || 'Standard Document',
           tags: ['Free Tier'],

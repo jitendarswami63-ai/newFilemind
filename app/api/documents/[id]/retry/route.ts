@@ -10,6 +10,8 @@ import { storageService } from '@/lib/storage/storage-service'
 import { detectFileFormat } from '@/lib/files/file-types'
 import { PDFDocument } from 'pdf-lib'
 
+import { isFreeTierStorageDocument } from '@/lib/ai/indexing-budget'
+
 export const maxDuration = 60
 export const dynamic = 'force-dynamic'
 
@@ -35,7 +37,7 @@ export async function POST(
 
   const { data: doc, error } = await supabase
     .from('documents')
-    .select('id, user_id, filename, storage_path, status, processing_locked_at, embedding_status, embedding_locked_at')
+    .select('id, user_id, filename, storage_path, status, processing_locked_at, embedding_status, embedding_locked_at, tags, extracted_data')
     .eq('id', id)
     .eq('user_id', user.id)
     .single()
@@ -66,7 +68,75 @@ export async function POST(
     }
   }
 
+  const isFreeTierPlaceholder = isFreeTierStorageDocument({
+    tags: doc.tags,
+    extractedData: doc.extracted_data,
+  })
+
   if (doc.status === 'completed') {
+    if (isFreeTierPlaceholder) {
+      if (!entitlements.hasAiFeatures) {
+        return NextResponse.json(
+          { error: 'AI document analysis and semantic indexing require Pro, Elite, or a Gemini BYOK key.' },
+          { status: 403 }
+        )
+      }
+      // Upgraded user manually triggering AI processing on a previously stored Free Tier upload
+      const isStrictFreeByok = !entitlements.isPaidPlan && Boolean(byokApiKey)
+      const procReservation = await reserveUserAiQuota({
+        userId: user.id,
+        feature: 'document_extraction',
+        tier: entitlements.tier,
+        estimatedTokens: 0,
+        skipHardLimits: isStrictFreeByok,
+      })
+      if (!procReservation.allowed) {
+        return NextResponse.json(
+          { error: procReservation.statusMessage || 'AI usage limit reached.', code: procReservation.reasonCode },
+          { status: 429 }
+        )
+      }
+      await reconcileUserAiQuota({
+        reservationId: procReservation.reservationId,
+        userId: user.id,
+        countRequest: false,
+        tier: entitlements.tier,
+      })
+
+      const { getServiceRoleClient } = await import('@/lib/ai/service-role-worker')
+      const adminClient = getServiceRoleClient()
+      await adminClient
+        .from('documents')
+        .update({
+          status: 'pending',
+          processing_stage: 'starting',
+          processing_attempts: 0,
+          processing_locked_at: null,
+          processing_token: null,
+          error_message: null,
+          tags: [],
+          extracted_data: {},
+          embedding_status: 'pending',
+          embedding_attempts: 0,
+          embedding_locked_at: null,
+          embedding_token: null,
+          embedding_error: null,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', id)
+        .eq('user_id', user.id)
+
+      after(async () => {
+        await processUniversalFile(id, undefined, byokApiKey, { isManualRetry: true })
+      })
+
+      return NextResponse.json({
+        success: true,
+        message: 'Full AI document analysis and indexing scheduled.',
+        documentId: id,
+      })
+    }
+
     if (doc.embedding_status !== 'completed') {
       if (!entitlements.hasAiFeatures) {
         return NextResponse.json(
@@ -163,6 +233,8 @@ export async function POST(
           .from('documents')
           .update({
             status: 'completed',
+            embedding_status: 'completed',
+            embedding_error: null,
             page_count: pageCount,
             doc_category: detectedFormat.category || 'Standard Document',
             tags: ['Free Tier'],

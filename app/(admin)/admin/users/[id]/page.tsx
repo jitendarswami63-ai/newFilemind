@@ -335,8 +335,18 @@ export default function AdminUserDetailPage() {
                       {new Date(doc.created_at).toLocaleDateString()}
                     </span>
                   </div>
-                  <span className="px-2 py-0.5 rounded-full bg-white border border-[#D8D0C2] text-[10px] font-semibold text-[#777064] whitespace-nowrap">
-                    {doc.processing_status || 'indexed'}
+                  <span
+                    className={`px-2 py-0.5 rounded-full border text-[10px] font-semibold whitespace-nowrap ${
+                      doc.status_tone === 'success'
+                        ? 'bg-[#EBF7EE] border-[#C3E6CB] text-[#1E7E34]'
+                        : doc.status_tone === 'warning'
+                          ? 'bg-[#FEF8EC] border-[#FDE68A] text-[#B45309]'
+                          : doc.status_tone === 'danger'
+                            ? 'bg-[#FDF2F2] border-[#F8D7DA] text-[#B91C1C]'
+                            : 'bg-white border-[#D8D0C2] text-[#777064]'
+                    }`}
+                  >
+                    {doc.display_status || doc.processing_status || 'completed'}
                   </span>
                 </div>
               ))}

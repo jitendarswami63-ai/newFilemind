@@ -5,6 +5,7 @@ import {
   DEFAULT_VERCEL_INDEXING_WALL_TIME_MS,
   LOCAL_INDEXING_WALL_TIME_MS,
   getIndexingCooldownRequirement,
+  isFreeTierStorageDocument,
   isIndexingLockExpired,
 } from '@/lib/ai/indexing-budget'
 import { isSameOrigin } from '@/lib/validation/origin'
@@ -48,7 +49,7 @@ export async function POST(
 
   const { data: doc, error: docError } = await supabase
     .from('documents')
-    .select('id, status, embedding_status, embedding_locked_at, embedding_error, updated_at')
+    .select('id, status, embedding_status, embedding_locked_at, embedding_error, updated_at, tags, extracted_data')
     .eq('id', id)
     .eq('user_id', user.id)
     .single()
@@ -140,6 +141,53 @@ export async function POST(
 
   const waveMaxWallTimeMs =
     process.env.VERCEL === '1' ? DEFAULT_VERCEL_INDEXING_WALL_TIME_MS : LOCAL_INDEXING_WALL_TIME_MS
+
+  const isFreeTierPlaceholder = isFreeTierStorageDocument({
+    tags: doc.tags,
+    extractedData: doc.extracted_data,
+  })
+
+  if (isFreeTierPlaceholder) {
+    if (isResume) {
+      return NextResponse.json({ success: true, skippedFreeTier: true })
+    }
+    const { getServiceRoleClient } = await import('@/lib/ai/service-role-worker')
+    const { processUniversalFile } = await import('@/lib/files/processing-engine')
+    const adminClient = getServiceRoleClient()
+    await adminClient
+      .from('documents')
+      .update({
+        status: 'pending',
+        processing_stage: 'starting',
+        processing_attempts: 0,
+        processing_locked_at: null,
+        processing_token: null,
+        error_message: null,
+        tags: [],
+        extracted_data: {},
+        embedding_status: 'pending',
+        embedding_attempts: 0,
+        embedding_token: null,
+        embedding_locked_at: null,
+        embedding_error: null,
+        updated_at: new Date().toISOString(),
+      })
+      .eq('id', id)
+      .eq('user_id', user.id)
+
+    after(async () => {
+      try {
+        await processUniversalFile(id, undefined, byokApiKey, { isManualRetry: true })
+      } catch (err) {
+        console.error(`[DocumentIndex] Upgraded Free Tier processing error for doc ${id}:`, err)
+      }
+    })
+
+    return NextResponse.json({
+      success: true,
+      message: 'Full AI extraction and semantic indexing scheduled.',
+    })
+  }
 
   after(async () => {
     try {

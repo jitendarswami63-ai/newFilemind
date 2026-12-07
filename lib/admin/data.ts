@@ -1,6 +1,7 @@
 import 'server-only'
 import { createClient as createSupabaseAdminClient } from '@supabase/supabase-js'
 import { PLAN_CONFIGS, PlanTier, formatBytes, getUserPlanTier } from '@/lib/subscription/plans'
+import { getAdminDocumentStatusDisplay } from '@/lib/ai/indexing-budget'
 import type { AdminPaymentTransaction } from './types'
 
 export function getAdminClient() {
@@ -388,6 +389,9 @@ export async function getAdminUserDetail(userId: string) {
     filename: string
     file_size: number
     processing_status: string
+    embedding_status: string | null
+    display_status: string
+    status_tone: 'success' | 'warning' | 'danger' | 'neutral'
     status: string
     created_at: string
   }> = []
@@ -395,23 +399,37 @@ export async function getAdminUserDetail(userId: string) {
   try {
     const { data: docs } = await admin
       .from('documents')
-      .select('id, filename, file_size, status, created_at')
+      .select('id, filename, file_size, status, embedding_status, tags, extracted_data, created_at')
       .eq('user_id', userId)
       .order('created_at', { ascending: false })
 
     if (docs) {
       totalDocs = docs.length
       totalStorageBytes = docs.reduce((acc, d) => acc + (Number(d.file_size) || 0), 0)
-      recentDocuments = docs.slice(0, 10).map((d) => ({
-        id: d.id,
-        title: d.filename,
-        file_name: d.filename,
-        filename: d.filename,
-        file_size: Number(d.file_size) || 0,
-        processing_status: d.status || 'completed',
-        status: d.status || 'completed',
-        created_at: d.created_at,
-      }))
+      recentDocuments = docs.slice(0, 10).map((d) => {
+        const display = getAdminDocumentStatusDisplay({
+          status: d.status,
+          embeddingStatus: d.embedding_status,
+          tags: Array.isArray(d.tags) ? d.tags : null,
+          extractedData:
+            d.extracted_data && typeof d.extracted_data === 'object'
+              ? (d.extracted_data as Record<string, unknown>)
+              : null,
+        })
+        return {
+          id: d.id,
+          title: d.filename,
+          file_name: d.filename,
+          filename: d.filename,
+          file_size: Number(d.file_size) || 0,
+          processing_status: d.status || 'completed',
+          embedding_status: d.embedding_status ?? null,
+          display_status: display.label,
+          status_tone: display.tone,
+          status: d.status || 'completed',
+          created_at: d.created_at,
+        }
+      })
     }
   } catch {}
 

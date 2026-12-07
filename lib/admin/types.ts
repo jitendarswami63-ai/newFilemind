@@ -84,6 +84,9 @@ export interface AdminUserDetail {
     file_name: string
     file_size: number
     processing_status: string
+    embedding_status?: string | null
+    display_status?: string
+    status_tone?: 'success' | 'warning' | 'danger' | 'neutral'
     created_at: string
   }>
 }

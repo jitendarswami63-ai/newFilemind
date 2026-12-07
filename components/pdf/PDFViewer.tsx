@@ -8,6 +8,7 @@ import type { DocumentStatus } from '@/types'
 import { fetchSignedUrlWithCache } from '@/lib/viewer/signed-url-cache'
 import {
   getIndexingCooldownRequirement,
+  isFreeTierStorageDocument,
   isIndexingLockExpired,
   shouldAutoResumeIndexing,
 } from '@/lib/ai/indexing-budget'
@@ -51,6 +52,7 @@ export function PDFViewer({
   const [errorMessage, setErrorMessage] = useState(initialError)
   const [docCategory, setDocCategory] = useState<string | null>(initialCategory || null)
   const [tags, setTags] = useState<string[]>(initialTags || [])
+  const [extractedDataState, setExtractedDataState] = useState<Record<string, unknown> | null>(extractedData ?? null)
   const [processingLockedAt, setProcessingLockedAt] = useState<string | null>(initialLockedAt || null)
   const [processingUpdatedAt, setProcessingUpdatedAt] = useState<string | null>(null)
   const [processingStage, setProcessingStage] = useState<string | null>(null)
@@ -175,9 +177,16 @@ export function PDFViewer({
 
   const [embeddingProgressNote, setEmbeddingProgressNote] = useState<string | null>(null)
 
+  const isFreeTierStorage =
+    status === 'completed' &&
+    isFreeTierStorageDocument({ tags, extractedData: extractedDataState })
+
   useEffect(() => {
     const isExtracting = status === 'pending' || status === 'processing'
-    const isIndexing = status === 'completed' && (embeddingStatus === 'pending' || embeddingStatus === 'processing')
+    const isIndexing =
+      !isFreeTierStorage &&
+      status === 'completed' &&
+      (embeddingStatus === 'pending' || embeddingStatus === 'processing')
     if (!isExtracting && !isIndexing) {
       return
     }
@@ -202,6 +211,7 @@ export function PDFViewer({
         if ('error_message' in data) setErrorMessage(data.error_message ?? null)
         if (data.doc_category) setDocCategory(data.doc_category)
         if (data.tags) setTags(data.tags)
+        if ('extracted_data' in data) setExtractedDataState(data.extracted_data ?? null)
         if ('processing_locked_at' in data) setProcessingLockedAt(data.processing_locked_at ?? null)
         if ('updated_at' in data) setProcessingUpdatedAt(data.updated_at ?? null)
         if ('processing_stage' in data) setProcessingStage(data.processing_stage ?? null)
@@ -238,7 +248,7 @@ export function PDFViewer({
           }).catch(() => {})
         }
 
-        if (data.status === 'completed' && (data.embedding_status === 'pending' || data.embedding_status === 'processing')) {
+        if (data.status === 'completed' && !isFreeTierStorageDocument({ tags: data.tags, extractedData: data.extracted_data }) && (data.embedding_status === 'pending' || data.embedding_status === 'processing')) {
           setIsEmbeddingStaleLock(isIndexingLockExpired(data.embedding_locked_at, nowMs))
           const { requiredGapMs } = getIndexingCooldownRequirement(data.embedding_error)
           if (
@@ -248,6 +258,8 @@ export function PDFViewer({
               embeddingLockedAt: data.embedding_locked_at,
               embeddingError: data.embedding_error,
               updatedAt: data.updated_at,
+              tags: data.tags,
+              extractedData: data.extracted_data,
               nowMs,
             }) &&
             nowMs - lastEmbedResumeAt >= requiredGapMs
@@ -268,7 +280,7 @@ export function PDFViewer({
       cancelled = true
       clearInterval(interval)
     }
-  }, [status, embeddingStatus, documentId])
+  }, [status, embeddingStatus, documentId, isFreeTierStorage])
 
   const handleRetry = async () => {
     setRetrying(true)
@@ -580,14 +592,22 @@ export function PDFViewer({
         </div>
       </div>
 
-      {typeof extractedData?.summary === 'string' && extractedData.summary.trim() && (
+      {typeof extractedDataState?.summary === 'string' && extractedDataState.summary.trim() && (
         <div className="px-5 py-3 bg-[#FAF5EC] border-b border-[#E5DED1] flex items-start gap-2.5 text-xs text-[#777064]">
           <span className="font-semibold text-[#292720] whitespace-nowrap">AI Summary:</span>
-          <span className="line-clamp-2 leading-relaxed">{extractedData.summary}</span>
+          <span className="line-clamp-2 leading-relaxed">{extractedDataState.summary}</span>
         </div>
       )}
 
-      {status === 'completed' && (embeddingStatus === 'pending' || embeddingStatus === 'processing') && (
+      {isFreeTierStorage && (
+        <div className="px-5 py-2.5 bg-[#FAF5EC] border-b border-[#E5DED1] flex flex-wrap items-center justify-between gap-3 text-xs text-[#777064]">
+          <span>
+            Stored in Free Tier mode — AI text extraction and semantic vector embeddings are skipped. Upgrade to Pro/Elite or add your Gemini API key in Settings to unlock AI indexing.
+          </span>
+        </div>
+      )}
+
+      {!isFreeTierStorage && status === 'completed' && (embeddingStatus === 'pending' || embeddingStatus === 'processing') && (
         <div className="px-5 py-2.5 bg-[#FAF5EC] border-b border-[#E5DED1] flex flex-wrap items-center justify-between gap-3 text-xs text-[#856837]">
           <div className="flex items-center gap-2">
             <Loader2 className="h-3.5 w-3.5 animate-spin text-[#9C7D47] shrink-0" />
@@ -615,7 +635,7 @@ export function PDFViewer({
         </div>
       )}
 
-      {status === 'completed' && embeddingStatus === 'failed' && (
+      {!isFreeTierStorage && status === 'completed' && embeddingStatus === 'failed' && (
         <div className="px-5 py-2.5 bg-[#FEF8EC] border-b border-[#FDE68A] flex flex-wrap items-center justify-between gap-3 text-xs text-[#B45309]">
           <div className="flex items-center gap-2">
             <AlertCircle className="h-4 w-4 text-[#B45309] shrink-0" />

@@ -5,6 +5,7 @@ import { DocumentCard } from './DocumentCard'
 import type { DocumentItem, PaginationMeta, FilterStatus } from '@/types'
 import {
   getIndexingCooldownRequirement,
+  isFreeTierStorageDocument,
   shouldAutoResumeIndexing,
 } from '@/lib/ai/indexing-budget'
 import {
@@ -178,7 +179,9 @@ export function DocumentList() {
     (d) =>
       d.status === 'pending' ||
       d.status === 'processing' ||
-      (d.status === 'completed' && (d.embedding_status === 'pending' || d.embedding_status === 'processing'))
+      (d.status === 'completed' &&
+        !isFreeTierStorageDocument({ tags: d.tags, extractedData: d.extracted_data }) &&
+        (d.embedding_status === 'pending' || d.embedding_status === 'processing'))
   )
   const hasActiveJobsRef = useRef(hasActiveJobs)
   const docsRef = useRef(documents)
@@ -231,6 +234,8 @@ export function DocumentList() {
           embeddingLockedAt: d.embedding_locked_at,
           embeddingError: d.embedding_error,
           updatedAt: d.updated_at,
+          tags: d.tags,
+          extractedData: d.extracted_data,
           nowMs: tickMs,
         })
       ) {

@@ -13,6 +13,11 @@ import {
   isPausedCheckpointStage,
   shouldAutoResumeExtraction,
 } from '../lib/ai/extraction-budget.ts'
+import {
+  getAdminDocumentStatusDisplay,
+  isFreeTierStorageDocument,
+  shouldAutoResumeIndexing,
+} from '../lib/ai/indexing-budget.ts'
 import { categorizeDocumentError } from '../lib/ai/pdf-page-validator.ts'
 
 console.log('==========================================================')
@@ -180,6 +185,78 @@ test('Scenario 7: Processor and DocumentList include RECITATION paraphrase fallb
   assert.match(listSrc, /shouldAutoResumeExtraction/)
   assert.match(cardSrc, /isExtractionStalledForUi/)
   assert.match(cardSrc, /Retry/)
+})
+
+test('Scenario 8: Free Tier storage documents never trigger indexing auto-resume or false Generating embeddings UI', () => {
+  const freeDocTags = ['Free Tier']
+  const freeExtracted = { notice: 'Free Tier storage - AI document understanding available on Pro & Elite' }
+
+  assert.equal(
+    isFreeTierStorageDocument({ tags: freeDocTags, extractedData: null }),
+    true
+  )
+  assert.equal(
+    isFreeTierStorageDocument({ tags: null, extractedData: freeExtracted }),
+    true
+  )
+  assert.equal(
+    isFreeTierStorageDocument({ tags: ['Invoice'], extractedData: { summary: 'Paid invoice' } }),
+    false
+  )
+
+  // Regression case: Free Tier upload completed storage without running embeddings (embedding_status: 'pending')
+  assert.equal(
+    shouldAutoResumeIndexing({
+      status: 'completed',
+      embeddingStatus: 'pending',
+      tags: freeDocTags,
+      extractedData: freeExtracted,
+    }),
+    false
+  )
+
+  // Paid document with pending/stalled embeddings still resumes cleanly
+  assert.equal(
+    shouldAutoResumeIndexing({
+      status: 'completed',
+      embeddingStatus: 'pending',
+      tags: ['Finance'],
+      extractedData: { summary: 'Annual financial statement' },
+    }),
+    true
+  )
+
+  const freeAdminStatus = getAdminDocumentStatusDisplay({
+    status: 'completed',
+    embeddingStatus: 'pending',
+    tags: freeDocTags,
+    extractedData: freeExtracted,
+  })
+  assert.equal(freeAdminStatus.label, 'Stored (Free Tier · No AI)')
+
+  const stalledAdminStatus = getAdminDocumentStatusDisplay({
+    status: 'completed',
+    embeddingStatus: 'processing',
+    tags: ['Research'],
+    extractedData: { summary: 'Paid paper' },
+  })
+  assert.equal(stalledAdminStatus.label, 'Completed · Embedding In Progress')
+  assert.equal(stalledAdminStatus.tone, 'warning')
+})
+
+test('Scenario 9: Free Tier upload routes set embedding_status completed and Migration 22 backfills pending Free Tier rows', () => {
+  const confirmSrc = fs.readFileSync(path.resolve('app/api/documents/confirm-upload/route.ts'), 'utf8')
+  const queueSrc = fs.readFileSync(path.resolve('app/api/documents/process-queue/route.ts'), 'utf8')
+  const sql22 = fs.readFileSync(
+    path.resolve('supabase/migrations/22_fix_free_tier_embedding_status.sql'),
+    'utf8'
+  )
+
+  assert.match(confirmSrc, /embedding_status:\s*'completed'/)
+  assert.match(queueSrc, /embedding_status:\s*'completed'/)
+  assert.match(sql22, /Free Tier/)
+  assert.match(sql22, /acquire_document_indexing/)
+  assert.match(sql22, /75 seconds/)
 })
 
 console.log('\n==========================================================')
