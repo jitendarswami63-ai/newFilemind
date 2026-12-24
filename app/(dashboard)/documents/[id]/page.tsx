@@ -23,6 +23,30 @@ export default async function DocumentViewerPage({
   const parsedPage = rawPage ? parseInt(rawPage, 10) : undefined
   const initialPage = parsedPage && !isNaN(parsedPage) && parsedPage > 0 ? parsedPage : undefined
 
+  const rawMode = typeof sParams?.mode === 'string' ? sParams.mode : undefined
+  const rawOffset = typeof sParams?.offset === 'string' ? parseInt(sParams.offset, 10) : undefined
+  const evidenceParams =
+    rawMode ||
+    typeof sParams?.q === 'string' ||
+    typeof sParams?.chunkId === 'string' ||
+    typeof sParams?.citId === 'string' ||
+    typeof sParams?.convId === 'string' ||
+    typeof sParams?.anchor === 'string'
+      ? {
+          mode:
+            rawMode === 'keyword' || rawMode === 'semantic' || rawMode === 'hybrid' || rawMode === 'citation'
+              ? (rawMode as 'keyword' | 'semantic' | 'hybrid' | 'citation')
+              : undefined,
+          q: typeof sParams?.q === 'string' ? sParams.q : undefined,
+          chunkId: typeof sParams?.chunkId === 'string' ? sParams.chunkId : undefined,
+          citId: typeof sParams?.citId === 'string' ? sParams.citId : undefined,
+          convId: typeof sParams?.convId === 'string' ? sParams.convId : undefined,
+          msgId: typeof sParams?.msgId === 'string' ? sParams.msgId : undefined,
+          offset: rawOffset !== undefined && !isNaN(rawOffset) && rawOffset >= 0 ? rawOffset : undefined,
+          anchor: typeof sParams?.anchor === 'string' ? sParams.anchor : undefined,
+        }
+      : undefined
+
   const supabase = await createClient()
   const auth = await verifyVaultAccess(supabase)
 
@@ -131,6 +155,7 @@ export default async function DocumentViewerPage({
         initialTags={doc.tags}
         initialLockedAt={doc.processing_locked_at}
         initialPage={initialPage}
+        evidenceParams={evidenceParams}
         storagePath={doc.storage_path}
         isLocked={isLocked}
         fileSize={(doc as { file_size?: number }).file_size}

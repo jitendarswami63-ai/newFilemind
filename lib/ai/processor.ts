@@ -50,6 +50,7 @@ import {
   extractNativePdfText,
   extractIntroductorySample,
 } from './native-pdf-extractor'
+import { buildParagraphBlocksFromText, type PageTextBlock } from './source-location'
 import {
   synthesizeDocumentMetadataWithGemini,
 } from './metadata-synthesizer'
@@ -635,7 +636,13 @@ async function processSegmentWithAdaptiveBisection({
   telemetry,
   deadlineMs,
 }: ProcessSegmentOptions): Promise<{
-  pages: Array<{ page_number: number; text: string }>
+  pages: Array<{
+    page_number: number
+    original_page_index?: number
+    extraction_method?: string
+    text_blocks?: PageTextBlock[]
+    text: string
+  }>
   metadata?: {
     doc_category?: string
     tags?: string[]
@@ -668,7 +675,12 @@ async function processSegmentWithAdaptiveBisection({
       segmentData.pages,
       segment.pageStart,
       segment.pageEnd
-    )
+    ).map((p) => ({
+      ...p,
+      original_page_index: Math.max(0, p.page_number - 1),
+      extraction_method: 'gemini_ocr_segment',
+      text_blocks: buildParagraphBlocksFromText(p.text, p.page_number, Math.max(0, p.page_number - 1)),
+    }))
 
     return {
       pages: remappedPages,
@@ -1132,7 +1144,13 @@ export async function processDocument(
     console.log(`[DocumentAI] docId=${documentId} stage=verify_all_pages attempt=${activeAttempt} status=started`)
     const allDbPages = await getDocumentPages(documentId)
 
-    const finalPages = allDbPages.map((p) => ({ page_number: p.page_number, text: p.extracted_text }))
+    const finalPages = allDbPages.map((p) => ({
+      page_number: p.page_number,
+      original_page_index: p.original_page_index ?? Math.max(0, p.page_number - 1),
+      extraction_method: p.extraction_method ?? undefined,
+      text_blocks: Array.isArray(p.text_blocks) ? p.text_blocks : undefined,
+      text: p.extracted_text,
+    }))
     validatePageIntegrity(finalPages, validatedPageCount)
 
     console.log(`[DocumentAI] docId=${documentId} stage=finalize attempt=${activeAttempt} status=started`)

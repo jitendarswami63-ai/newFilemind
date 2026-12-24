@@ -7,6 +7,7 @@ import Link from 'next/link'
 import { Search, Loader2, FileText, ArrowRight, Sparkles, AlertCircle, FileSearch, Lock } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 import type { SearchResultItem } from '@/types'
+import { buildReaderEvidenceHref } from '@/lib/ai/evidence-resolver'
 import { useUserPlan } from '@/lib/subscription/plan'
 import { useUpgradeModal } from '@/components/subscription/UpgradeModalContext'
 
@@ -14,6 +15,7 @@ export default function SearchPage() {
   const { isPro, entitlements } = useUserPlan()
   const { openUpgradeModal } = useUpgradeModal()
   const [query, setQuery] = useState('')
+  const [submittedQuery, setSubmittedQuery] = useState('')
   const [results, setResults] = useState<SearchResultItem[]>([])
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -31,6 +33,7 @@ export default function SearchPage() {
     setError(null)
     setResults([])
     setSearched(true)
+    setSubmittedQuery(trimmed)
 
     try {
       const response = await fetch(`/api/search?q=${encodeURIComponent(trimmed)}`)
@@ -216,11 +219,21 @@ export default function SearchPage() {
                   result.page_start === result.page_end
                     ? `Page ${result.page_start}`
                     : `Pages ${result.page_start}–${result.page_end}`
+                const matchMode = result.match_mode || 'keyword'
+                const readerHref = buildReaderEvidenceHref({
+                  documentId: result.document_id,
+                  page: result.original_page_number ?? result.page_start,
+                  mode: matchMode,
+                  query: submittedQuery || query.trim(),
+                  chunkId: result.chunk_id,
+                  offset: result.start_char_offset,
+                  anchor: result.excerpt,
+                })
 
                 return (
                   <Link
                     key={result.chunk_id}
-                    href={`/documents/${result.document_id}?page=${result.page_start}`}
+                    href={readerHref}
                     className="block group"
                   >
                     <div className="p-5 rounded-2xl border border-[#E5DED1] bg-[#FFFCF5] hover:bg-[#FAF5EC] hover:border-[#C5A878] hover:shadow-sm transition-all duration-150 shadow-2xs relative overflow-hidden">
@@ -239,6 +252,19 @@ export default function SearchPage() {
                           )}
                         </div>
                         <div className="flex items-center gap-2 flex-shrink-0">
+                          <span
+                            className={`text-[10px] font-semibold px-2 py-0.5 rounded-full border ${
+                              matchMode === 'semantic'
+                                ? 'bg-amber-50 text-amber-800 border-amber-200'
+                                : 'bg-yellow-50 text-yellow-800 border-yellow-300'
+                            }`}
+                          >
+                            {matchMode === 'semantic'
+                              ? 'Semantic Passage'
+                              : matchMode === 'hybrid'
+                                ? 'Hybrid Match'
+                                : 'Exact Keyword'}
+                          </span>
                           <span className="text-xs font-semibold text-[#9C7D47] bg-[#FAF5EC] border border-[#E5DED1] px-2.5 py-1 rounded-full">
                             {pageLabel}
                           </span>

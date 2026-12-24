@@ -56,6 +56,10 @@ export interface PaginationMeta {
   hasMore: boolean
 }
 
+import type { ChunkPageSpan, HighlightMode, NormalizedBBox } from '@/lib/ai/source-location'
+
+export type { ChunkPageSpan, HighlightMode, NormalizedBBox }
+
 export interface SearchResultItem {
   document_id: string
   filename: string
@@ -67,15 +71,36 @@ export interface SearchResultItem {
   snippet: string
   score: number
   content?: string
+  original_page_number?: number
+  original_page_index?: number
+  start_char_offset?: number | null
+  end_char_offset?: number | null
+  block_id?: string | null
+  source_locations?: ChunkPageSpan[]
+  bounding_boxes?: NormalizedBBox[]
+  extraction_method?: string | null
+  match_mode?: HighlightMode
+  excerpt?: string
 }
 
 export interface VerifiedCitation {
+  citationId?: string
   raw: string
   filename: string
   pageStart: number
   pageEnd: number
   verified: boolean
   matchedDocumentId?: string
+  matchedChunkId?: string
+  originalPageNumber?: number
+  originalPageIndex?: number
+  excerpt?: string
+  startCharOffset?: number | null
+  endCharOffset?: number | null
+  blockId?: string | null
+  sourceLocations?: ChunkPageSpan[]
+  bboxes?: NormalizedBBox[]
+  extractionMethod?: string | null
   unverifiedReason?: string
 }
 
@@ -92,6 +117,15 @@ export interface AskAISource {
   isCited?: boolean
   verified?: boolean
   verifiedCitationCount?: number
+  original_page_number?: number
+  original_page_index?: number
+  start_char_offset?: number | null
+  end_char_offset?: number | null
+  block_id?: string | null
+  source_locations?: ChunkPageSpan[]
+  bounding_boxes?: NormalizedBBox[]
+  extraction_method?: string | null
+  excerpt?: string
 }
 
 export interface AskAIMessage {

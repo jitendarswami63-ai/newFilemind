@@ -1,4 +1,10 @@
 import type { TelemetryContext } from '@/lib/ai/providers/types'
+import {
+  extractBestSupportingExcerpt,
+  type ChunkPageSpan,
+  type HighlightMode,
+  type NormalizedBBox,
+} from '../ai/source-location.ts'
 
 export interface SearchResultItem {
   document_id: string
@@ -11,6 +17,16 @@ export interface SearchResultItem {
   snippet: string
   score: number
   content?: string
+  original_page_number?: number
+  original_page_index?: number
+  start_char_offset?: number | null
+  end_char_offset?: number | null
+  block_id?: string | null
+  source_locations?: ChunkPageSpan[]
+  bounding_boxes?: NormalizedBBox[]
+  extraction_method?: string | null
+  match_mode?: HighlightMode
+  excerpt?: string
 }
 
 export interface HybridSearchOptions {
@@ -34,6 +50,14 @@ export interface SemanticCandidate {
   chunk_index?: number
   content: string
   similarity: number
+  original_page_number?: number
+  original_page_index?: number
+  start_char_offset?: number | null
+  end_char_offset?: number | null
+  block_id?: string | null
+  source_locations?: ChunkPageSpan[]
+  bounding_boxes?: NormalizedBBox[]
+  extraction_method?: string | null
 }
 
 export interface LexicalCandidate {
@@ -47,6 +71,14 @@ export interface LexicalCandidate {
   content: string
   rank_score?: number
   is_exact_match?: boolean
+  original_page_number?: number
+  original_page_index?: number
+  start_char_offset?: number | null
+  end_char_offset?: number | null
+  block_id?: string | null
+  source_locations?: ChunkPageSpan[]
+  bounding_boxes?: NormalizedBBox[]
+  extraction_method?: string | null
 }
 
 export const DEFAULT_SEMANTIC_SIMILARITY_THRESHOLD = 0.65
@@ -201,6 +233,14 @@ export function fuseAndFilterSearchResults(
     lexicalRank: number | null
     isExactMatch: boolean
     similarity: number | null
+    original_page_number?: number
+    original_page_index?: number
+    start_char_offset?: number | null
+    end_char_offset?: number | null
+    block_id?: string | null
+    source_locations?: ChunkPageSpan[]
+    bounding_boxes?: NormalizedBBox[]
+    extraction_method?: string | null
   }
 
   const chunkMap = new Map<string, ChunkMeta>()
@@ -227,6 +267,14 @@ export function fuseAndFilterSearchResults(
         lexicalRank: null,
         isExactMatch: false,
         similarity: typeof item.similarity === 'number' ? item.similarity : null,
+        original_page_number: item.original_page_number ?? item.page_start,
+        original_page_index: item.original_page_index ?? Math.max(0, item.page_start - 1),
+        start_char_offset: item.start_char_offset ?? null,
+        end_char_offset: item.end_char_offset ?? null,
+        block_id: item.block_id ?? null,
+        source_locations: Array.isArray(item.source_locations) ? item.source_locations : undefined,
+        bounding_boxes: Array.isArray(item.bounding_boxes) ? item.bounding_boxes : undefined,
+        extraction_method: item.extraction_method ?? null,
       })
     }
   })
@@ -240,6 +288,13 @@ export function fuseAndFilterSearchResults(
     if (existing) {
       existing.lexicalRank = rank
       if (item.is_exact_match) existing.isExactMatch = true
+      if (!existing.block_id && item.block_id) existing.block_id = item.block_id
+      if ((!existing.source_locations || existing.source_locations.length === 0) && item.source_locations) {
+        existing.source_locations = item.source_locations
+      }
+      if ((!existing.bounding_boxes || existing.bounding_boxes.length === 0) && item.bounding_boxes) {
+        existing.bounding_boxes = item.bounding_boxes
+      }
     } else {
       chunkMap.set(item.chunk_id, {
         chunk_id: item.chunk_id,
@@ -253,6 +308,14 @@ export function fuseAndFilterSearchResults(
         lexicalRank: rank,
         isExactMatch: Boolean(item.is_exact_match),
         similarity: null,
+        original_page_number: item.original_page_number ?? item.page_start,
+        original_page_index: item.original_page_index ?? Math.max(0, item.page_start - 1),
+        start_char_offset: item.start_char_offset ?? null,
+        end_char_offset: item.end_char_offset ?? null,
+        block_id: item.block_id ?? null,
+        source_locations: Array.isArray(item.source_locations) ? item.source_locations : undefined,
+        bounding_boxes: Array.isArray(item.bounding_boxes) ? item.bounding_boxes : undefined,
+        extraction_method: item.extraction_method ?? null,
       })
     }
   })
@@ -280,6 +343,16 @@ export function fuseAndFilterSearchResults(
     content: string
     score: number
     rrfScore: number
+    original_page_number?: number
+    original_page_index?: number
+    start_char_offset?: number | null
+    end_char_offset?: number | null
+    block_id?: string | null
+    source_locations?: ChunkPageSpan[]
+    bounding_boxes?: NormalizedBBox[]
+    extraction_method?: string | null
+    match_mode: HighlightMode
+    excerpt: string
   }
 
   const scoredChunks: InternalScoredChunk[] = []
@@ -311,6 +384,14 @@ export function fuseAndFilterSearchResults(
       score += EXACT_MATCH_BOOST
     }
 
+    const matchMode: HighlightMode = isSemanticOnly
+      ? 'semantic'
+      : item.semanticRank !== null && item.lexicalRank !== null
+        ? 'hybrid'
+        : 'keyword'
+
+    const bestExcerpt = extractBestSupportingExcerpt(cleanQuery, item.content, { maxLength: 380 }).excerpt
+
     scoredChunks.push({
       document_id: item.document_id,
       filename: item.filename,
@@ -321,6 +402,16 @@ export function fuseAndFilterSearchResults(
       content: item.content,
       score: Number(score.toFixed(6)),
       rrfScore: score,
+      original_page_number: item.original_page_number ?? item.page_start,
+      original_page_index: item.original_page_index ?? Math.max(0, item.page_start - 1),
+      start_char_offset: item.start_char_offset ?? null,
+      end_char_offset: item.end_char_offset ?? null,
+      block_id: item.block_id ?? null,
+      source_locations: item.source_locations,
+      bounding_boxes: item.bounding_boxes,
+      extraction_method: item.extraction_method ?? null,
+      match_mode: matchMode,
+      excerpt: bestExcerpt,
     })
   }
 
@@ -343,6 +434,16 @@ export function fuseAndFilterSearchResults(
       snippet: createBoundedSnippet(c.content, cleanQuery, MAX_SNIPPET_LENGTH),
       score: c.score,
       content: c.content,
+      original_page_number: c.original_page_number,
+      original_page_index: c.original_page_index,
+      start_char_offset: c.start_char_offset,
+      end_char_offset: c.end_char_offset,
+      block_id: c.block_id,
+      source_locations: c.source_locations,
+      bounding_boxes: c.bounding_boxes,
+      extraction_method: c.extraction_method,
+      match_mode: c.match_mode,
+      excerpt: c.excerpt,
     }))
 
     console.log(
@@ -404,6 +505,16 @@ export function fuseAndFilterSearchResults(
       snippet: coalescedSnippet,
       score: primary.score,
       content: primary.content,
+      original_page_number: primary.original_page_number,
+      original_page_index: primary.original_page_index,
+      start_char_offset: primary.start_char_offset,
+      end_char_offset: primary.end_char_offset,
+      block_id: primary.block_id,
+      source_locations: primary.source_locations,
+      bounding_boxes: primary.bounding_boxes,
+      extraction_method: primary.extraction_method,
+      match_mode: primary.match_mode,
+      excerpt: primary.excerpt,
     })
   }
 

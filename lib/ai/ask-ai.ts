@@ -223,9 +223,15 @@ Please provide a factual, well-structured answer with inline document citations 
 
   const sources: AskAISource[] = results.map((r, idx) => {
     const isCited = verifiedIndices.has(idx)
-    const verifiedCitationCount = citations.filter(
+    const matchingCitations = citations.filter(
+      (c) => c.verified && c.matchedDocumentId === r.document_id &&
+        ((!c.matchedChunkId && r.page_start <= c.pageEnd && r.page_end >= c.pageStart) ||
+          c.matchedChunkId === r.chunk_id)
+    )
+    const verifiedCitationCount = matchingCitations.length || citations.filter(
       (c) => c.verified && c.matchedDocumentId === r.document_id
     ).length
+    const primaryCitation = matchingCitations[0]
 
     return {
       document_id: r.document_id,
@@ -240,6 +246,15 @@ Please provide a factual, well-structured answer with inline document citations 
       isCited,
       verified: isCited,
       verifiedCitationCount,
+      original_page_number: primaryCitation?.originalPageNumber ?? r.original_page_number ?? r.page_start,
+      original_page_index: primaryCitation?.originalPageIndex ?? r.original_page_index ?? Math.max(0, r.page_start - 1),
+      start_char_offset: primaryCitation?.startCharOffset ?? r.start_char_offset ?? null,
+      end_char_offset: primaryCitation?.endCharOffset ?? r.end_char_offset ?? null,
+      block_id: primaryCitation?.blockId ?? r.block_id ?? null,
+      source_locations: primaryCitation?.sourceLocations ?? r.source_locations,
+      bounding_boxes: primaryCitation?.bboxes ?? r.bounding_boxes,
+      extraction_method: primaryCitation?.extractionMethod ?? r.extraction_method ?? null,
+      excerpt: primaryCitation?.excerpt ?? r.excerpt,
     }
   })
 

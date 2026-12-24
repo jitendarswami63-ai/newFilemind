@@ -33,11 +33,21 @@ export interface AuthoritativeDocument {
   optimization_status?: string | null
 }
 
+import type { ChunkPageSpan, NormalizedBBox, PageTextBlock } from './source-location'
+
+export interface PageInsertMetadata {
+  page_number: number
+  text: string
+  original_page_index?: number
+  extraction_method?: string
+  text_blocks?: PageTextBlock[]
+}
+
 export interface FinalizePayload {
   doc_category: string
   tags: string[]
   metadata: NormalizedMetadataItem[]
-  pages: Array<{ page_number: number; text: string }>
+  pages: PageInsertMetadata[]
   page_count: number
   is_scanned: boolean
 }
@@ -432,7 +442,7 @@ export async function saveSegmentPagesCheckpoint({
   documentId: string
   userId: string
   fencingToken: string
-  pages: Array<{ page_number: number; text: string }>
+  pages: PageInsertMetadata[]
   stage: string
 }): Promise<boolean> {
   const client = getServiceRoleClient()
@@ -451,16 +461,32 @@ export async function saveSegmentPagesCheckpoint({
   }
 
   if (pages.length > 0) {
-    const { error: pageErr } = await client
+    const extendedRows = pages.map((p) => ({
+      document_id: documentId,
+      page_number: p.page_number,
+      original_page_index: p.original_page_index ?? Math.max(0, p.page_number - 1),
+      extracted_text: p.text,
+      extraction_method: p.extraction_method ?? null,
+      text_blocks: p.text_blocks ?? [],
+    }))
+
+    let { error: pageErr } = await client
       .from('document_pages')
-      .upsert(
-        pages.map((p) => ({
-          document_id: documentId,
-          page_number: p.page_number,
-          extracted_text: p.text,
-        })),
-        { onConflict: 'document_id,page_number' }
-      )
+      .upsert(extendedRows, { onConflict: 'document_id,page_number' })
+
+    if (pageErr && (pageErr.code === '42703' || pageErr.message?.includes('column'))) {
+      const legacyRetry = await client
+        .from('document_pages')
+        .upsert(
+          pages.map((p) => ({
+            document_id: documentId,
+            page_number: p.page_number,
+            extracted_text: p.text,
+          })),
+          { onConflict: 'document_id,page_number' }
+        )
+      pageErr = legacyRetry.error
+    }
 
     if (pageErr) {
       console.error(`[Checkpoint] Failed to upsert pages for doc ${documentId}:`, pageErr.message)
@@ -524,6 +550,9 @@ export async function downloadDocumentBuffer(
 export interface PageRecord {
   page_number: number
   extracted_text: string
+  original_page_index?: number | null
+  extraction_method?: string | null
+  text_blocks?: PageTextBlock[] | null
 }
 
 export async function getDocumentPages(documentId: string): Promise<PageRecord[]> {
@@ -531,15 +560,32 @@ export async function getDocumentPages(documentId: string): Promise<PageRecord[]
   const allPages: PageRecord[] = []
   const pageSize = 1000
   let from = 0
+  let useExtendedCols = true
 
   while (true) {
     const to = from + pageSize - 1
-    const { data, error } = await client
+    let { data, error } = await client
       .from('document_pages')
-      .select('page_number, extracted_text')
+      .select(
+        useExtendedCols
+          ? 'page_number, extracted_text, original_page_index, extraction_method, text_blocks'
+          : 'page_number, extracted_text'
+      )
       .eq('document_id', documentId)
       .order('page_number', { ascending: true })
       .range(from, to)
+
+    if (error && useExtendedCols && (error.code === '42703' || error.message?.includes('column'))) {
+      useExtendedCols = false
+      const fallbackRes = await client
+        .from('document_pages')
+        .select('page_number, extracted_text')
+        .eq('document_id', documentId)
+        .order('page_number', { ascending: true })
+        .range(from, to)
+      data = fallbackRes.data as typeof data
+      error = fallbackRes.error
+    }
 
     if (error) {
       throw new Error(`Failed to read document pages: ${error.message}`)
@@ -549,7 +595,7 @@ export async function getDocumentPages(documentId: string): Promise<PageRecord[]
       break
     }
 
-    allPages.push(...(data as PageRecord[]))
+    allPages.push(...(data as unknown as PageRecord[]))
 
     if (data.length < pageSize) {
       break
@@ -660,8 +706,28 @@ export async function saveEmbeddedChunkWave(
   }
 
   const UPSERT_BATCH = 100
+  let useExtendedCols = true
   for (let i = 0; i < chunks.length; i += UPSERT_BATCH) {
-    const batch = chunks.slice(i, i + UPSERT_BATCH).map((c) => ({
+    const slice = chunks.slice(i, i + UPSERT_BATCH)
+    const extendedBatch = slice.map((c) => ({
+      document_id: documentId,
+      page_start: c.page_start,
+      page_end: c.page_end,
+      chunk_index: c.chunk_index,
+      content: c.content,
+      content_hash: c.content_hash,
+      embedding: c.embedding,
+      original_page_number: c.original_page_number ?? c.page_start,
+      original_page_index: c.original_page_index ?? Math.max(0, c.page_start - 1),
+      start_char_offset: c.start_char_offset ?? null,
+      end_char_offset: c.end_char_offset ?? null,
+      block_id: c.block_id ?? null,
+      source_locations: c.source_locations ?? [],
+      bounding_boxes: c.bounding_boxes ?? [],
+      extraction_method: c.extraction_method ?? null,
+      updated_at: new Date().toISOString(),
+    }))
+    const legacyBatch = slice.map((c) => ({
       document_id: documentId,
       page_start: c.page_start,
       page_end: c.page_end,
@@ -672,9 +738,17 @@ export async function saveEmbeddedChunkWave(
       updated_at: new Date().toISOString(),
     }))
 
-    const { error } = await client
+    let { error } = await client
       .from('document_chunks')
-      .upsert(batch, { onConflict: 'document_id,chunk_index' })
+      .upsert(useExtendedCols ? extendedBatch : legacyBatch, { onConflict: 'document_id,chunk_index' })
+
+    if (error && useExtendedCols && (error.code === '42703' || error.message?.includes('column'))) {
+      useExtendedCols = false
+      const retry = await client
+        .from('document_chunks')
+        .upsert(legacyBatch, { onConflict: 'document_id,chunk_index' })
+      error = retry.error
+    }
 
     if (error) {
       console.error(`[DocumentIndex] Chunk wave upsert error:`, error.message)
@@ -763,6 +837,14 @@ export interface ChunkInsertPayload {
   content: string
   content_hash: string
   embedding: string
+  original_page_number?: number
+  original_page_index?: number
+  start_char_offset?: number | null
+  end_char_offset?: number | null
+  block_id?: string | null
+  source_locations?: ChunkPageSpan[]
+  bounding_boxes?: NormalizedBBox[]
+  extraction_method?: string | null
 }
 
 export async function finalizeIndexing(

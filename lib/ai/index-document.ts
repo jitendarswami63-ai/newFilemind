@@ -108,7 +108,13 @@ export async function indexDocument(
     console.log(`[DocumentIndex] docId=${documentId} stage=chunking attempt=1 status=started`)
     const chunks = chunkDocumentPages(
       documentId,
-      pages.map((p) => ({ page_number: p.page_number, text: p.extracted_text }))
+      pages.map((p) => ({
+        page_number: p.page_number,
+        original_page_index: p.original_page_index ?? Math.max(0, p.page_number - 1),
+        extraction_method: p.extraction_method ?? undefined,
+        text_blocks: Array.isArray(p.text_blocks) ? p.text_blocks : [],
+        text: p.extracted_text,
+      }))
     )
 
     validateChunksIntegrity(chunks)
@@ -223,6 +229,14 @@ export async function indexDocument(
           content: c.content,
           content_hash: c.content_hash,
           embedding: JSON.stringify(vector),
+          original_page_number: c.original_page_number ?? c.page_start,
+          original_page_index: c.original_page_index ?? Math.max(0, c.page_start - 1),
+          start_char_offset: c.start_char_offset ?? null,
+          end_char_offset: c.end_char_offset ?? null,
+          block_id: c.block_id ?? null,
+          source_locations: c.source_locations ?? [],
+          bounding_boxes: c.bounding_boxes ?? [],
+          extraction_method: c.extraction_method ?? null,
         }
       })
 

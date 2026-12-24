@@ -794,31 +794,52 @@ export async function executeHybridSearch(
     lexicalCandidates.length === 0 &&
     filterDocId
   ) {
-    const { data: docFallbackChunks } = await supabase
+    const { data: docFallbackChunks, error: docFallbackErr } = await supabase
       .from('document_chunks')
-      .select('id, document_id, page_start, page_end, chunk_index, content')
+      .select(
+        'id, document_id, page_start, page_end, chunk_index, content, original_page_number, original_page_index, start_char_offset, end_char_offset, block_id, source_locations, bounding_boxes, extraction_method'
+      )
       .eq('document_id', filterDocId)
       .order('chunk_index', { ascending: true })
       .limit(resultLimit)
 
-    if (Array.isArray(docFallbackChunks) && docFallbackChunks.length > 0) {
+    let resolvedFallbackChunks: Array<Record<string, unknown>> | null = docFallbackChunks as Array<Record<string, unknown>> | null
+    if (docFallbackErr && (docFallbackErr.code === '42703' || docFallbackErr.message?.includes('column'))) {
+      const legacyFallback = await supabase
+        .from('document_chunks')
+        .select('id, document_id, page_start, page_end, chunk_index, content')
+        .eq('document_id', filterDocId)
+        .order('chunk_index', { ascending: true })
+        .limit(resultLimit)
+      resolvedFallbackChunks = legacyFallback.data as Array<Record<string, unknown>> | null
+    }
+
+    if (Array.isArray(resolvedFallbackChunks) && resolvedFallbackChunks.length > 0) {
       const { data: docInfo } = await supabase
         .from('documents')
         .select('filename, doc_category')
         .eq('id', filterDocId)
         .single()
 
-      lexicalCandidates = docFallbackChunks.map((c) => ({
-        chunk_id: c.id,
-        document_id: c.document_id,
+      lexicalCandidates = resolvedFallbackChunks.map((c) => ({
+        chunk_id: String(c.id),
+        document_id: String(c.document_id),
         filename: docInfo?.filename || 'Document',
         doc_category: docInfo?.doc_category,
-        page_start: c.page_start,
-        page_end: c.page_end,
-        chunk_index: c.chunk_index,
-        content: c.content,
+        page_start: Number(c.page_start),
+        page_end: Number(c.page_end),
+        chunk_index: Number(c.chunk_index),
+        content: String(c.content || ''),
         rank_score: 0.1,
         is_exact_match: false,
+        original_page_number: typeof c.original_page_number === 'number' ? c.original_page_number : Number(c.page_start),
+        original_page_index: typeof c.original_page_index === 'number' ? c.original_page_index : Math.max(0, Number(c.page_start) - 1),
+        start_char_offset: typeof c.start_char_offset === 'number' ? c.start_char_offset : null,
+        end_char_offset: typeof c.end_char_offset === 'number' ? c.end_char_offset : null,
+        block_id: typeof c.block_id === 'string' ? c.block_id : null,
+        source_locations: Array.isArray(c.source_locations) ? c.source_locations : undefined,
+        bounding_boxes: Array.isArray(c.bounding_boxes) ? c.bounding_boxes : undefined,
+        extraction_method: typeof c.extraction_method === 'string' ? c.extraction_method : null,
       }))
     }
   }

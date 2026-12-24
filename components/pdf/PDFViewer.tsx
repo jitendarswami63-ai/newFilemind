@@ -4,6 +4,7 @@ import React, { useEffect, useState, useCallback, useRef } from 'react'
 import { Loader2, RefreshCw, AlertCircle, Clock, ShieldCheck, Tag, Folder, Maximize2, Minimize2 } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 import { BiometricUnlockChallenge } from '@/components/auth/BiometricUnlockChallenge'
+import { PdfJsCanvasViewer, type EvidenceQueryParams } from '@/components/pdf/PdfJsCanvasViewer'
 import type { DocumentStatus } from '@/types'
 import { fetchSignedUrlWithCache } from '@/lib/viewer/signed-url-cache'
 import {
@@ -29,6 +30,7 @@ interface PDFViewerProps {
   initialTags?: string[] | null
   initialLockedAt?: string | null
   initialPage?: number
+  evidenceParams?: EvidenceQueryParams
   storagePath?: string
   isLocked?: boolean
   extractedData?: Record<string, unknown> | null
@@ -43,6 +45,7 @@ export function PDFViewer({
   initialTags,
   initialLockedAt,
   initialPage,
+  evidenceParams,
   storagePath,
   isLocked = false,
   extractedData,
@@ -657,11 +660,13 @@ export function PDFViewer({
         </div>
       )}
 
-      <div className={`w-full ${isFullscreen ? 'flex-1 h-[calc(100vh-48px)]' : 'h-[75vh] md:h-[82vh]'} bg-[#F3EFE5]`}>
-        <iframe
-          src={initialPage && initialPage > 0 ? `${signedUrl}#page=${initialPage}` : signedUrl}
-          className="w-full h-full border-none"
-          title="PDF Document Viewer"
+      <div className="w-full bg-[#F3EFE5]">
+        <PdfJsCanvasViewer
+          documentId={documentId}
+          pdfUrl={signedUrl}
+          initialPage={initialPage || 1}
+          evidenceParams={evidenceParams}
+          isFullscreen={isFullscreen}
         />
       </div>
     </div>

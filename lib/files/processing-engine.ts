@@ -22,11 +22,42 @@ import type { BillingTier, TelemetryContext } from '@/lib/ai/providers/types'
 import { broadcastJobStatusChange } from '@/lib/ai/telemetry/recorder'
 import { reconcileUserAiQuota } from '@/lib/ai/telemetry/quota'
 import { getServerUserTier } from '@/lib/subscription/plan-server'
+import { buildParagraphBlocksFromText } from '@/lib/ai/source-location'
 
 function createAdminClient() {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL!
   const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY!
   return createSupabaseAdminClient(url, serviceKey)
+}
+
+async function replaceDocumentPages(
+  admin: ReturnType<typeof createAdminClient>,
+  documentId: string,
+  pages: Array<{ page_number: number; extracted_text: string }>,
+  extractionMethod: string
+): Promise<void> {
+  await admin.from('document_pages').delete().eq('document_id', documentId)
+  if (pages.length === 0) return
+
+  const extended = pages.map((p) => ({
+    document_id: documentId,
+    page_number: p.page_number,
+    original_page_index: Math.max(0, p.page_number - 1),
+    extracted_text: p.extracted_text,
+    extraction_method: extractionMethod,
+    text_blocks: buildParagraphBlocksFromText(p.extracted_text, p.page_number, Math.max(0, p.page_number - 1)),
+  }))
+
+  const { error } = await admin.from('document_pages').insert(extended)
+  if (error && (error.code === '42703' || error.message?.includes('column'))) {
+    await admin.from('document_pages').insert(
+      pages.map((p) => ({
+        document_id: documentId,
+        page_number: p.page_number,
+        extracted_text: p.extracted_text,
+      }))
+    )
+  }
 }
 
 function getGeminiClient(apiKeyOverride?: string): GoogleGenAI | null {
@@ -155,14 +186,7 @@ const documentProcessor: FileProcessor = async (documentId, doc, buffer, format)
   }
 
   // Insert pages for search and semantic indexing
-  await admin.from('document_pages').delete().eq('document_id', documentId)
-  await admin.from('document_pages').insert(
-    pages.map((p) => ({
-      document_id: documentId,
-      page_number: p.page_number,
-      extracted_text: p.extracted_text,
-    }))
-  )
+  await replaceDocumentPages(admin, documentId, pages, `universal_${format.extension.toLowerCase()}`)
 
   // AI analysis pipeline
   const gemini = getGeminiClient(doc.byokApiKey)
@@ -251,14 +275,7 @@ const presentationProcessor: FileProcessor = async (documentId, doc, buffer, for
         }))
       : [{ page_number: 1, extracted_text: `Presentation: ${doc.filename}` }]
 
-  await admin.from('document_pages').delete().eq('document_id', documentId)
-  await admin.from('document_pages').insert(
-    pages.map((p) => ({
-      document_id: documentId,
-      page_number: p.page_number,
-      extracted_text: p.extracted_text,
-    }))
-  )
+  await replaceDocumentPages(admin, documentId, pages, 'universal_pptx')
 
   const gemini = getGeminiClient(doc.byokApiKey)
   const candidateModels = getCandidateModels()
@@ -348,14 +365,7 @@ const spreadsheetProcessor: FileProcessor = async (documentId, doc, buffer, form
     },
   ]
 
-  await admin.from('document_pages').delete().eq('document_id', documentId)
-  await admin.from('document_pages').insert(
-    pages.map((p) => ({
-      document_id: documentId,
-      page_number: p.page_number,
-      extracted_text: p.extracted_text,
-    }))
-  )
+  await replaceDocumentPages(admin, documentId, pages, `universal_${ext}`)
 
   const gemini = getGeminiClient(doc.byokApiKey)
   const candidateModels = getCandidateModels()
@@ -439,14 +449,7 @@ const codeProcessor: FileProcessor = async (documentId, doc, buffer, format) => 
     pages.push({ page_number: 1, extracted_text: `Code file: ${doc.filename}` })
   }
 
-  await admin.from('document_pages').delete().eq('document_id', documentId)
-  await admin.from('document_pages').insert(
-    pages.map((p) => ({
-      document_id: documentId,
-      page_number: p.page_number,
-      extracted_text: p.extracted_text,
-    }))
-  )
+  await replaceDocumentPages(admin, documentId, pages, `universal_code_${format.extension.toLowerCase()}`)
 
   const gemini = getGeminiClient(doc.byokApiKey)
   const candidateModels = getCandidateModels()
@@ -545,14 +548,12 @@ const imageProcessor: FileProcessor = async (documentId, doc, buffer, format) =>
 
   // Insert OCR/transcription into document_pages so Ask AI and Search can query it
   const pageText = aiResult.extracted_text || aiResult.summary || `Image: ${doc.filename}`
-  await admin.from('document_pages').delete().eq('document_id', documentId)
-  await admin.from('document_pages').insert([
-    {
-      document_id: documentId,
-      page_number: 1,
-      extracted_text: pageText,
-    },
-  ])
+  await replaceDocumentPages(
+    admin,
+    documentId,
+    [{ page_number: 1, extracted_text: pageText }],
+    'gemini_image_ocr'
+  )
 
   await admin
     .from('documents')
@@ -600,14 +601,12 @@ const mediaProcessor: FileProcessor = async (documentId, doc, buffer, format) =>
   const cleanName = doc.filename.replace(/\.[a-zA-Z0-9]+$/i, '').replace(/[-_]/g, ' ')
 
   const pageText = `${categoryLabel} file: ${doc.filename} (${format.label}). Stored securely in FileMind vault.`
-  await admin.from('document_pages').delete().eq('document_id', documentId)
-  await admin.from('document_pages').insert([
-    {
-      document_id: documentId,
-      page_number: 1,
-      extracted_text: pageText,
-    },
-  ])
+  await replaceDocumentPages(
+    admin,
+    documentId,
+    [{ page_number: 1, extracted_text: pageText }],
+    `media_${categoryLabel.toLowerCase()}`
+  )
 
   await admin
     .from('documents')
@@ -658,14 +657,12 @@ const archiveProcessor: FileProcessor = async (documentId, doc, buffer, format) 
       : 'No files cataloged'
 
   const pageText = `Archive ${doc.filename} containing ${manifest.totalFiles} files: ${manifestSnippet}`
-  await admin.from('document_pages').delete().eq('document_id', documentId)
-  await admin.from('document_pages').insert([
-    {
-      document_id: documentId,
-      page_number: 1,
-      extracted_text: pageText,
-    },
-  ])
+  await replaceDocumentPages(
+    admin,
+    documentId,
+    [{ page_number: 1, extracted_text: pageText }],
+    `archive_${format.extension.toLowerCase()}`
+  )
 
   await admin
     .from('documents')

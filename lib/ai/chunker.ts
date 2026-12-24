@@ -1,8 +1,17 @@
 import { createHash } from 'crypto'
+import {
+  computeChunkLocationMetadata,
+  type ChunkPageSpan,
+  type NormalizedBBox,
+  type PageTextBlock,
+} from './source-location.ts'
 
 export interface PageText {
   page_number: number
   text: string
+  original_page_index?: number | null
+  extraction_method?: string | null
+  text_blocks?: PageTextBlock[]
 }
 
 export interface DocumentChunk {
@@ -12,6 +21,14 @@ export interface DocumentChunk {
   page_end: number
   content: string
   content_hash: string
+  original_page_number?: number
+  original_page_index?: number
+  start_char_offset?: number | null
+  end_char_offset?: number | null
+  block_id?: string | null
+  source_locations?: ChunkPageSpan[]
+  bounding_boxes?: NormalizedBBox[]
+  extraction_method?: string | null
 }
 
 const TARGET_CHUNK_CHARS = 3200
@@ -151,6 +168,16 @@ export function chunkDocumentPages(
       .update(`${documentId}:${index}:${chunk.page_start}:${chunk.page_end}:${chunk.content}`)
       .digest('hex')
 
+    const pagesInRange = sortedPages.filter(
+      (p) => p.page_number >= chunk.page_start && p.page_number <= chunk.page_end
+    )
+    const location = computeChunkLocationMetadata(
+      chunk.content,
+      chunk.page_start,
+      chunk.page_end,
+      pagesInRange
+    )
+
     return {
       document_id: documentId,
       chunk_index: index,
@@ -158,6 +185,14 @@ export function chunkDocumentPages(
       page_end: chunk.page_end,
       content: chunk.content,
       content_hash: hash,
+      original_page_number: location.original_page_number,
+      original_page_index: location.original_page_index,
+      start_char_offset: location.start_char_offset,
+      end_char_offset: location.end_char_offset,
+      block_id: location.block_id,
+      source_locations: location.source_locations,
+      bounding_boxes: location.bounding_boxes,
+      extraction_method: location.extraction_method,
     }
   })
 }

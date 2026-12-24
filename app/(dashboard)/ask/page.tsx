@@ -30,7 +30,8 @@ import {
   Check,
 } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
-import type { AskAIMessage, AskAISource, Conversation } from '@/types'
+import type { AskAIMessage, AskAISource, Conversation, VerifiedCitation } from '@/types'
+import { buildReaderEvidenceHref } from '@/lib/ai/evidence-resolver'
 import { VoiceInputButton } from '@/components/audio/VoiceInputButton'
 import { ReadAloudButton } from '@/components/audio/ReadAloudButton'
 import { useAudioRecorder } from '@/lib/audio/use-audio-recorder'
@@ -52,7 +53,16 @@ function normalizeDocName(name: string): string {
   return name.trim().toLowerCase().replace(/\s+/g, ' ').replace(/\.pdf$/i, '').replace(/[^a-z0-9]/g, '')
 }
 
-function renderInlineTextWithCitations(text: string, sources?: AskAISource[]) {
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+function renderInlineTextWithCitations(
+  text: string,
+  sources?: AskAISource[],
+  verifiedCitations?: VerifiedCitation[],
+  usedCitationIndices?: Set<number>,
+  conversationId?: string | null,
+  messageId?: string
+) {
   if (!text) return null
 
   const citationRegex = /(\[(?:(?:Document|Doc):\s*)?["']?([^,"'\n\]]+?)["']?,\s*(?:Pages?|p\.?|pp\.?):?\s*(\d+)(?:\s*[–-]\s*(\d+))?(?:\s*\((?:Unverified Citation|Unverified)\))?\])/gi
@@ -75,10 +85,40 @@ function renderInlineTextWithCitations(text: string, sources?: AskAISource[]) {
     const isUnverified = rawMatch.toLowerCase().includes('unverified')
 
     const cleanName = normalizeDocName(rawFilename)
-    const matchedSource = sources?.find((s) => {
-      const sClean = normalizeDocName(s.filename)
-      return sClean === cleanName || (sClean.length > 5 && (sClean.includes(cleanName) || cleanName.includes(sClean)))
-    })
+
+    // Pick the next unconsumed VerifiedCitation for this exact citation occurrence first
+    let matchedCitation: VerifiedCitation | undefined
+    if (Array.isArray(verifiedCitations) && verifiedCitations.length > 0 && !isUnverified) {
+      for (let cIdx = 0; cIdx < verifiedCitations.length; cIdx++) {
+        if (usedCitationIndices?.has(cIdx)) continue
+        const vc = verifiedCitations[cIdx]
+        if (!vc.verified) continue
+        const vcName = normalizeDocName(vc.filename)
+        const nameMatches =
+          vcName === cleanName ||
+          (vcName.length > 5 && (vcName.includes(cleanName) || cleanName.includes(vcName)))
+        if (nameMatches && vc.pageStart === pageStart) {
+          matchedCitation = vc
+          usedCitationIndices?.add(cIdx)
+          break
+        }
+      }
+    }
+
+    const matchedSource =
+      sources?.find((s) =>
+        matchedCitation?.matchedChunkId ? s.chunk_id === matchedCitation.matchedChunkId : false
+      ) ||
+      sources?.find((s) => {
+        const sClean = normalizeDocName(s.filename)
+        const nameMatches =
+          sClean === cleanName || (sClean.length > 5 && (sClean.includes(cleanName) || cleanName.includes(sClean)))
+        return nameMatches && pageStart >= s.page_start && pageStart <= s.page_end
+      }) ||
+      sources?.find((s) => {
+        const sClean = normalizeDocName(s.filename)
+        return sClean === cleanName || (sClean.length > 5 && (sClean.includes(cleanName) || cleanName.includes(sClean)))
+      })
 
     parts.push({
       type: 'citation',
@@ -86,6 +126,7 @@ function renderInlineTextWithCitations(text: string, sources?: AskAISource[]) {
       filename: rawFilename,
       pageStart,
       matchedSource,
+      matchedCitation,
       isUnverified,
     })
 
@@ -101,14 +142,32 @@ function renderInlineTextWithCitations(text: string, sources?: AskAISource[]) {
 
   return parts.map((part, pIdx) => {
     if (part.type === 'citation') {
-      if (part.matchedSource && !part.isUnverified) {
+      const targetDocId = part.matchedCitation?.matchedDocumentId || part.matchedSource?.document_id
+      if (targetDocId && !part.isUnverified) {
+        const href = buildReaderEvidenceHref({
+          documentId: targetDocId,
+          page: part.matchedCitation?.originalPageNumber ?? part.pageStart,
+          mode: 'citation',
+          chunkId: part.matchedCitation?.matchedChunkId || part.matchedSource?.chunk_id,
+          citationId: part.matchedCitation?.citationId,
+          conversationId: conversationId && UUID_REGEX.test(conversationId) ? conversationId : undefined,
+          messageId: messageId && UUID_REGEX.test(messageId) ? messageId : undefined,
+          offset: part.matchedCitation?.startCharOffset ?? part.matchedSource?.start_char_offset,
+          anchor: part.matchedCitation?.excerpt || part.matchedSource?.excerpt || part.matchedSource?.snippet?.slice(0, 110),
+        })
+        const displayName = part.matchedCitation?.filename || part.matchedSource?.filename || part.filename
+
         return (
           <Link
             key={pIdx}
-            href={`/documents/${part.matchedSource.document_id}?page=${part.pageStart}`}
+            href={href}
             target="_blank"
             className="inline-flex items-center gap-1.5 px-2.5 py-0.5 mx-1 rounded-full text-xs font-semibold bg-[#FAF5EC] text-[#9C7D47] border border-[#E5DED1] hover:bg-[#F8F4EA] hover:border-[#C5A878] transition-all align-baseline shadow-2xs"
-            title={`View ${part.matchedSource.filename} on Page ${part.pageStart}`}
+            title={
+              part.matchedCitation?.excerpt
+                ? `View ${displayName} · Page ${part.pageStart}: "${part.matchedCitation.excerpt.slice(0, 90)}..."`
+                : `View ${displayName} on Page ${part.pageStart}`
+            }
           >
             <FileText className="h-3 w-3 inline text-[#9C7D47]" />
             <span>Page {part.pageStart}</span>
@@ -154,10 +213,23 @@ function renderInlineTextWithCitations(text: string, sources?: AskAISource[]) {
   })
 }
 
-function FormattedAssistantMessage({ content, sources }: { content: string; sources?: AskAISource[] }) {
+function FormattedAssistantMessage({
+  content,
+  sources,
+  verifiedCitations,
+  conversationId,
+  messageId,
+}: {
+  content: string
+  sources?: AskAISource[]
+  verifiedCitations?: VerifiedCitation[]
+  conversationId?: string | null
+  messageId?: string
+}) {
   if (!content) return null
 
   const blocks = content.split(/\n\n+/)
+  const usedCitationIndices = new Set<number>()
 
   return (
     <div className="space-y-3">
@@ -175,7 +247,14 @@ function FormattedAssistantMessage({ content, sources }: { content: string; sour
                 const itemContent = line.replace(/^[-*•]\s+|^\d+\.\s+/, '')
                 return (
                   <li key={lIdx} className="text-sm leading-relaxed text-[#292720]">
-                    {renderInlineTextWithCitations(itemContent, sources)}
+                    {renderInlineTextWithCitations(
+                      itemContent,
+                      sources,
+                      verifiedCitations,
+                      usedCitationIndices,
+                      conversationId,
+                      messageId
+                    )}
                   </li>
                 )
               })}
@@ -186,7 +265,14 @@ function FormattedAssistantMessage({ content, sources }: { content: string; sour
         if (/^###\s+/.test(trimmed)) {
           return (
             <h4 key={bIdx} className="text-sm font-bold text-[#292720] mt-3 mb-1">
-              {renderInlineTextWithCitations(trimmed.replace(/^###\s+/, ''), sources)}
+              {renderInlineTextWithCitations(
+                trimmed.replace(/^###\s+/, ''),
+                sources,
+                verifiedCitations,
+                usedCitationIndices,
+                conversationId,
+                messageId
+              )}
             </h4>
           )
         }
@@ -194,14 +280,28 @@ function FormattedAssistantMessage({ content, sources }: { content: string; sour
         if (/^##\s+/.test(trimmed)) {
           return (
             <h3 key={bIdx} className="text-base font-bold text-[#292720] mt-4 mb-1.5">
-              {renderInlineTextWithCitations(trimmed.replace(/^##\s+/, ''), sources)}
+              {renderInlineTextWithCitations(
+                trimmed.replace(/^##\s+/, ''),
+                sources,
+                verifiedCitations,
+                usedCitationIndices,
+                conversationId,
+                messageId
+              )}
             </h3>
           )
         }
 
         return (
           <p key={bIdx} className="text-sm leading-relaxed text-[#292720]">
-            {renderInlineTextWithCitations(trimmed, sources)}
+            {renderInlineTextWithCitations(
+              trimmed,
+              sources,
+              verifiedCitations,
+              usedCitationIndices,
+              conversationId,
+              messageId
+            )}
           </p>
         )
       })}
@@ -1047,7 +1147,13 @@ export default function AskAiPage() {
                       {message.content}
                     </div>
                   ) : (
-                    <FormattedAssistantMessage content={message.content} sources={message.sources} />
+                    <FormattedAssistantMessage
+                      content={message.content}
+                      sources={message.sources}
+                      verifiedCitations={message.verifiedCitations}
+                      conversationId={currentConversationId}
+                      messageId={message.id}
+                    />
                   )}
 
                   {message.role === 'assistant' && message.hasSufficientEvidence === false && (
@@ -1142,7 +1248,20 @@ export default function AskAiPage() {
                                   </button>
 
                                   <Link
-                                    href={`/documents/${src.document_id}?page=${src.page_start}`}
+                                    href={buildReaderEvidenceHref({
+                                      documentId: src.document_id,
+                                      page: src.original_page_number ?? src.page_start,
+                                      mode: 'citation',
+                                      chunkId: src.chunk_id,
+                                      conversationId:
+                                        currentConversationId && UUID_REGEX.test(currentConversationId)
+                                          ? currentConversationId
+                                          : undefined,
+                                      messageId:
+                                        message.id && UUID_REGEX.test(message.id) ? message.id : undefined,
+                                      offset: src.start_char_offset,
+                                      anchor: src.excerpt || src.snippet?.slice(0, 110),
+                                    })}
                                     target="_blank"
                                     className="text-[#9C7D47] hover:underline font-semibold flex items-center gap-1 transition-colors"
                                   >

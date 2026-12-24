@@ -30,6 +30,8 @@ import {
   Sparkles,
 } from 'lucide-react'
 import dynamic from 'next/dynamic'
+import type { EvidenceQueryParams } from '@/components/pdf/PdfJsCanvasViewer'
+import { findKeywordMatchRanges } from '@/lib/ai/source-location'
 import { detectFileFormat, FileFormatDefinition } from '@/lib/files/file-types'
 import { getFileIconForFilename } from '@/lib/files/file-icons'
 import { formatFileSize, formatDate } from '@/lib/utils'
@@ -57,6 +59,7 @@ interface FileViewerProps {
   initialTags?: string[] | null
   initialLockedAt?: string | null
   initialPage?: number
+  evidenceParams?: EvidenceQueryParams
   storagePath?: string
   isLocked?: boolean
   fileSize?: number | null
@@ -76,6 +79,7 @@ export function FileViewer(props: FileViewerProps) {
     initialTags,
     initialLockedAt,
     initialPage,
+    evidenceParams,
     storagePath,
     isLocked = false,
     fileSize,
@@ -97,6 +101,7 @@ export function FileViewer(props: FileViewerProps) {
         initialTags={initialTags}
         initialLockedAt={initialLockedAt}
         initialPage={initialPage}
+        evidenceParams={evidenceParams}
         storagePath={storagePath}
         isLocked={isLocked}
         extractedData={extractedData}
@@ -173,7 +178,12 @@ export function FileViewer(props: FileViewerProps) {
         ) : format.previewType === 'video' ? (
           <VideoPlayer documentId={documentId} filename={filename} />
         ) : format.previewType === 'code' || format.previewType === 'text' ? (
-          <CodeViewer documentId={documentId} filename={filename} format={format} />
+          <CodeViewer
+            documentId={documentId}
+            filename={filename}
+            format={format}
+            highlightQuery={evidenceParams?.q || evidenceParams?.anchor}
+          />
         ) : format.previewType === 'spreadsheet' ? (
           <SpreadsheetViewer documentId={documentId} filename={filename} extractedData={extractedData} />
         ) : format.previewType === 'archive' ? (
@@ -375,10 +385,12 @@ function CodeViewer({
   documentId,
   filename,
   format,
+  highlightQuery,
 }: {
   documentId: string
   filename: string
   format: FileFormatDefinition
+  highlightQuery?: string
 }) {
   const [content, setContent] = useState<string>('')
   const [loading, setLoading] = useState(true)
@@ -462,7 +474,28 @@ function CodeViewer({
                     {idx + 1}
                   </td>
                   <td className={`py-0.5 ${wordWrap ? 'whitespace-pre-wrap break-all' : 'whitespace-pre'}`}>
-                    {line || ' '}
+                    {highlightQuery && line ? (() => {
+                      const matches = findKeywordMatchRanges(line, highlightQuery)
+                      if (matches.length === 0) return line
+                      const nodes: React.ReactNode[] = []
+                      let pos = 0
+                      matches.forEach((r, rIdx) => {
+                        if (r.start > pos) nodes.push(line.slice(pos, r.start))
+                        nodes.push(
+                          <mark
+                            key={rIdx}
+                            className="bg-yellow-300/70 text-[#292720] rounded px-0.5"
+                          >
+                            {line.slice(r.start, r.end)}
+                          </mark>
+                        )
+                        pos = r.end
+                      })
+                      if (pos < line.length) nodes.push(line.slice(pos))
+                      return nodes
+                    })() : (
+                      line || ' '
+                    )}
                   </td>
                 </tr>
               ))}

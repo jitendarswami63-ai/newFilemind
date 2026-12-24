@@ -4,6 +4,7 @@ import path from 'path'
 const cspHeader = `
   default-src 'self';
   script-src 'self' 'unsafe-inline' 'unsafe-eval' https://translate.google.com https://translate.googleapis.com https://www.gstatic.com https://checkout.razorpay.com https://*.razorpay.com https://www.googletagmanager.com https://*.googletagmanager.com https://*.google-analytics.com;
+  worker-src 'self' blob:;
   style-src 'self' 'unsafe-inline' https://www.gstatic.com https://fonts.googleapis.com;
   style-src-elem 'self' 'unsafe-inline' https://www.gstatic.com https://fonts.googleapis.com;
   font-src 'self' https://fonts.gstatic.com data:;
