@@ -118,5 +118,40 @@ export function sanitizeNvidiaError(err: unknown): string {
     return 'NVIDIA NIM service is temporarily unavailable. Please retry in a few moments.'
   }
 
+  if (lower.includes('degraded function') || lower.includes('end of life')) {
+    return 'NVIDIA embedding model endpoint is temporarily degraded or unavailable.'
+  }
+
   return 'NVIDIA NIM service encountered an error while analyzing documents. Please try again.'
+}
+
+export function isNvidiaContentFilterError(err: unknown): boolean {
+  if (!err) return false
+  const lower = String(err instanceof Error ? err.message : err).toLowerCase()
+  return (
+    lower.includes('input rejected by content') ||
+    (lower.includes('(422)') && (lower.includes('content') || lower.includes('rejected')))
+  )
+}
+
+export function isNvidiaEmbeddingUnavailableError(err: unknown): boolean {
+  if (!err) return false
+  if (isNvidiaContentFilterError(err)) return false
+  const lower = String(err instanceof Error ? err.message : err).toLowerCase()
+  return (
+    lower.includes('degraded function cannot be invoked') ||
+    lower.includes('degraded function') ||
+    lower.includes('reached its end of life') ||
+    lower.includes('not found for account') ||
+    lower.includes('(400)') ||
+    lower.includes('(401)') ||
+    lower.includes('(403)') ||
+    lower.includes('(404)') ||
+    lower.includes('(410)') ||
+    lower.includes('(502)') ||
+    lower.includes('(503)') ||
+    lower.includes('(504)') ||
+    lower.includes('failed to generate nvidia embeddings') ||
+    lower.includes('nvidia_api_key is not configured')
+  )
 }

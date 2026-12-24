@@ -6,6 +6,8 @@ import {
   NVIDIA_NIM_BASE_URL,
   getActiveProvider,
   normalizeNvidiaModel,
+  isNvidiaEmbeddingUnavailableError,
+  isNvidiaContentFilterError,
 } from '../lib/ai/providers/provider-utils.ts'
 import {
   verifyCitationsAgainstEvidence,
@@ -73,6 +75,18 @@ test('Scenario 3: sanitizeNvidiaError shields API keys and translates HTTP codes
 
   const timeoutErr = new Error('The operation was aborted due to timeout')
   timeoutErr.name = 'TimeoutError'
+  const degradedErr = new Error(
+    'NVIDIA embedding error (400): {"status":400,"title":"Bad Request","detail":"Function id \'df5396b2-ecdb-45f0-9a79-d1cc9a18d769\': DEGRADED function cannot be invoked"}'
+  )
+  assert.ok(isNvidiaEmbeddingUnavailableError(degradedErr), 'DEGRADED 400 must trigger failover')
+  assert.equal(isNvidiaContentFilterError(degradedErr), false)
+
+  const contentErr = new Error(
+    'NVIDIA embedding error (422): {"error": {"message": "input rejected by content moderation"}}'
+  )
+  assert.ok(isNvidiaContentFilterError(contentErr), '422 content rejection must be detected')
+  assert.equal(isNvidiaEmbeddingUnavailableError(contentErr), false)
+
   const sanitizedTimeout = sanitizeNvidiaError(timeoutErr)
   assert.ok(sanitizedTimeout.includes('timed out'))
 })

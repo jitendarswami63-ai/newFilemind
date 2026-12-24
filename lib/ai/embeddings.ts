@@ -20,6 +20,8 @@ import {
   getNvidiaEmbeddingModelName,
   getActiveEmbeddingProvider,
   getActiveEmbeddingModelName as resolveActiveEmbeddingModelName,
+  isNvidiaContentFilterError,
+  isNvidiaEmbeddingUnavailableError,
   type EmbeddingProvider,
 } from './providers/provider-utils.ts'
 
@@ -27,7 +29,27 @@ export {
   DEFAULT_NVIDIA_EMBEDDING_MODEL,
   NVIDIA_EMBEDDING_BATCH_SIZE,
   getActiveEmbeddingProvider,
+  isNvidiaContentFilterError,
+  isNvidiaEmbeddingUnavailableError,
   type EmbeddingProvider,
+}
+
+const NVIDIA_EMBED_COOLDOWN_MS = 5 * 60 * 1000
+let nvidiaEmbedDegradedUntilMs = 0
+
+export function markNvidiaEmbeddingsDegraded(): void {
+  nvidiaEmbedDegradedUntilMs = Date.now() + NVIDIA_EMBED_COOLDOWN_MS
+}
+
+export function isNvidiaEmbeddingsDegraded(nowMs: number = Date.now()): boolean {
+  return nowMs < nvidiaEmbedDegradedUntilMs
+}
+
+export function hasGeminiEmbeddingFallback(apiKeyOverride?: string): boolean {
+  return Boolean(
+    (apiKeyOverride && apiKeyOverride.trim().length > 0) ||
+      (process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0)
+  )
 }
 
 const rawEnvModel = process.env.GEMINI_EMBEDDING_MODEL
@@ -53,6 +75,30 @@ export function getActiveEmbeddingModelName(): string {
   return resolveActiveEmbeddingModelName(EMBEDDING_MODEL)
 }
 
+export function resolveEffectiveEmbeddingProvider(apiKeyOverride?: string): {
+  provider: EmbeddingProvider
+  modelName: string
+  failoverActive: boolean
+} {
+  const primary = getActiveEmbeddingProvider()
+  if (
+    primary === 'nvidia' &&
+    isNvidiaEmbeddingsDegraded() &&
+    hasGeminiEmbeddingFallback(apiKeyOverride)
+  ) {
+    return {
+      provider: 'gemini',
+      modelName: EMBEDDING_MODEL,
+      failoverActive: true,
+    }
+  }
+  return {
+    provider: primary,
+    modelName: resolveActiveEmbeddingModelName(EMBEDDING_MODEL),
+    failoverActive: false,
+  }
+}
+
 let geminiClient: GoogleGenAI | null = null
 
 interface CacheEntry {
@@ -64,9 +110,9 @@ const queryEmbeddingCache = new Map<string, CacheEntry>()
 
 const inFlightQueryRequests = new Map<string, Promise<number[]>>()
 
-export function generateQueryCacheKey(query: string): string {
+export function generateQueryCacheKey(query: string, modelOverride?: string): string {
   const normalized = query.trim().toLowerCase().replace(/\s+/g, ' ')
-  const modelName = getActiveEmbeddingModelName()
+  const modelName = modelOverride || resolveEffectiveEmbeddingProvider().modelName
   return crypto
     .createHash('sha256')
     .update(`${normalized}:${modelName}:${EMBEDDING_DIMENSION}:v1`)
@@ -460,8 +506,12 @@ async function callNvidiaEmbedBatchWithRetry(
           errorSummary: classified.errorSummary,
         })
 
-        if (status === 401 || status === 403 || status === 400 || status === 404 || status === 422) {
-          throw new Error(`NVIDIA embedding error (${status}): ${errText.slice(0, 200)}`)
+        if (status === 401 || status === 403 || status === 400 || status === 404 || status === 410 || status === 422) {
+          const err = new Error(`NVIDIA embedding error (${status}): ${errText.slice(0, 200)}`)
+          if (isNvidiaEmbeddingUnavailableError(err)) {
+            markNvidiaEmbeddingsDegraded()
+          }
+          throw err
         }
         const retryAfterRaw = response.headers.get('retry-after')
         const retryAfterSec = retryAfterRaw ? parseFloat(retryAfterRaw) : NaN
@@ -556,8 +606,12 @@ async function callNvidiaEmbedBatchWithRetry(
         msg.includes('(403)') ||
         msg.includes('(400)') ||
         msg.includes('(404)') ||
+        msg.includes('(410)') ||
         msg.includes('(422)')
       ) {
+        if (isNvidiaEmbeddingUnavailableError(err)) {
+          markNvidiaEmbeddingsDegraded()
+        }
         throw err
       }
       if (attempt < 2) {
@@ -582,9 +636,21 @@ export async function embedDocumentChunk(
 ): Promise<number[]> {
   const titleFormatted = documentTitle && documentTitle.trim().length > 0 ? documentTitle.trim() : 'none'
   const formattedInput = `title: ${titleFormatted} | text: ${chunkText.trim()}`
-  if (getActiveEmbeddingProvider() === 'nvidia') {
-    const [vec] = await callNvidiaEmbedBatchWithRetry([formattedInput], 'passage', telemetry)
-    return vec
+  const resolved = resolveEffectiveEmbeddingProvider(apiKeyOverride)
+  if (resolved.provider === 'nvidia') {
+    try {
+      const [vec] = await callNvidiaEmbedBatchWithRetry([formattedInput], 'passage', telemetry)
+      return vec
+    } catch (err) {
+      if (
+        (isNvidiaEmbeddingUnavailableError(err) || isNvidiaContentFilterError(err)) &&
+        hasGeminiEmbeddingFallback(apiKeyOverride)
+      ) {
+        if (isNvidiaEmbeddingUnavailableError(err)) markNvidiaEmbeddingsDegraded()
+        return await callEmbedWithRetry(formattedInput, apiKeyOverride, telemetry)
+      }
+      throw err
+    }
   }
   return await callEmbedWithRetry(formattedInput, apiKeyOverride, telemetry)
 }
@@ -599,9 +665,10 @@ export async function embedSearchQuery(
     throw new Error('Search query text cannot be empty')
   }
 
+  const resolved = resolveEffectiveEmbeddingProvider(apiKeyOverride)
   let cacheKey: string | null = null
   try {
-    cacheKey = generateQueryCacheKey(cleanQuery)
+    cacheKey = generateQueryCacheKey(cleanQuery, resolved.modelName)
     const cached = getCachedQueryEmbedding(cacheKey)
     if (cached) {
       return cached
@@ -611,16 +678,34 @@ export async function embedSearchQuery(
     return await inFlightQueryRequests.get(cacheKey)!
   }
 
-  const provider = getActiveEmbeddingProvider()
   const formattedQuery =
-    provider === 'nvidia' ? cleanQuery : `task: search result | query: ${cleanQuery}`
+    resolved.provider === 'nvidia' ? cleanQuery : `task: search result | query: ${cleanQuery}`
 
   const embeddingPromise = (async () => {
     try {
-      const vector =
-        provider === 'nvidia'
-          ? (await callNvidiaEmbedBatchWithRetry([formattedQuery], 'query', telemetry))[0]
-          : await callEmbedWithRetry(formattedQuery, apiKeyOverride, telemetry)
+      let vector: number[]
+      if (resolved.provider === 'nvidia') {
+        try {
+          vector = (await callNvidiaEmbedBatchWithRetry([formattedQuery], 'query', telemetry))[0]
+        } catch (nvErr) {
+          if (
+            (isNvidiaEmbeddingUnavailableError(nvErr) || isNvidiaContentFilterError(nvErr)) &&
+            hasGeminiEmbeddingFallback(apiKeyOverride)
+          ) {
+            if (isNvidiaEmbeddingUnavailableError(nvErr)) markNvidiaEmbeddingsDegraded()
+            vector = await callEmbedWithRetry(
+              `task: search result | query: ${cleanQuery}`,
+              apiKeyOverride,
+              telemetry
+            )
+            setCachedQueryEmbedding(generateQueryCacheKey(cleanQuery, EMBEDDING_MODEL), vector)
+            return vector
+          }
+          throw nvErr
+        }
+      } else {
+        vector = await callEmbedWithRetry(formattedQuery, apiKeyOverride, telemetry)
+      }
       if (cacheKey) {
         setCachedQueryEmbedding(cacheKey, vector)
       }
@@ -791,13 +876,14 @@ export async function embedChunksConcurrently(
   chunks: Array<{ chunk_index: number; content: string }>,
   documentTitle?: string | null,
   apiKeyOverride?: string,
-  telemetry?: TelemetryContext
+  telemetry?: TelemetryContext,
+  options?: { providerOverride?: EmbeddingProvider }
 ): Promise<Map<number, number[]>> {
   const results = new Map<number, number[]>()
   if (chunks.length === 0) return results
 
   const titleFormatted = documentTitle && documentTitle.trim().length > 0 ? documentTitle.trim() : 'none'
-  const provider = getActiveEmbeddingProvider()
+  const provider = options?.providerOverride ?? resolveEffectiveEmbeddingProvider(apiKeyOverride).provider
   const batchSize = provider === 'nvidia' ? NVIDIA_EMBEDDING_BATCH_SIZE : EMBEDDING_BATCH_SIZE
 
   const batches: Array<Array<{ chunk_index: number; content: string }>> = []
@@ -834,10 +920,26 @@ export async function embedChunksConcurrently(
         results.set(items[i].chunk_index, vectors[i])
       }
     } catch (batchErr: unknown) {
+      if (provider === 'nvidia' && isNvidiaEmbeddingUnavailableError(batchErr)) {
+        markNvidiaEmbeddingsDegraded()
+        throw batchErr
+      }
       if (provider === 'gemini' && isQuotaExhaustedError(batchErr)) {
         throw batchErr
       }
       if (items.length <= 1) {
+        if (
+          provider === 'nvidia' &&
+          isNvidiaContentFilterError(batchErr) &&
+          hasGeminiEmbeddingFallback(apiKeyOverride)
+        ) {
+          console.warn(
+            `[Embedding] Single chunk ${items[0]?.chunk_index} rejected by NVIDIA content filter, failing over chunk to Gemini.`
+          )
+          const vectors = await callEmbedBatchWithRetry(formattedInputs, apiKeyOverride, batchTelemetry)
+          results.set(items[0].chunk_index, vectors[0])
+          return
+        }
         throw batchErr
       }
       const mid = Math.ceil(items.length / 2)

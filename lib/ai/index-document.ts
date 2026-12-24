@@ -13,13 +13,18 @@ import {
 } from './service-role-worker'
 import { chunkDocumentPages, scopeContentHashToModel, validateChunksIntegrity, estimateChunkTokens } from './chunker'
 import {
+  EMBEDDING_MODEL,
   embedChunksConcurrently,
-  getActiveEmbeddingModelName,
-  getActiveEmbeddingProvider,
-  validateEmbeddingVector,
+  hasGeminiEmbeddingFallback,
+  isNvidiaEmbeddingUnavailableError,
   isPerMinuteTokenRateLimitError,
   isQuotaExhaustedError,
+  markNvidiaEmbeddingsDegraded,
+  resolveEffectiveEmbeddingProvider,
+  validateEmbeddingVector,
+  type EmbeddingProvider,
 } from './embeddings'
+import { getNvidiaEmbeddingModelName } from './providers/provider-utils'
 
 import {
   DEFAULT_VERCEL_INDEXING_WALL_TIME_MS,
@@ -42,9 +47,10 @@ export async function indexDocument(
   options?: { maxWallTimeMs?: number; triggerSource?: string; feature?: string }
 ): Promise<boolean> {
   const waveStartedAt = Date.now()
-  const embeddingProvider = getActiveEmbeddingProvider()
-  const isNvidia = embeddingProvider === 'nvidia'
-  const defaultWallTimeMs = isNvidia
+  const activeResolved = resolveEffectiveEmbeddingProvider(apiKeyOverride)
+  let activeProvider: EmbeddingProvider = activeResolved.provider
+  const isNvidiaInitial = activeProvider === 'nvidia'
+  const defaultWallTimeMs = isNvidiaInitial
     ? process.env.VERCEL === '1'
       ? DEFAULT_VERCEL_INDEXING_WALL_TIME_MS
       : LOCAL_INDEXING_WALL_TIME_MS
@@ -81,7 +87,7 @@ export async function indexDocument(
   } catch {}
 
   const featureName = options?.feature || 'semantic_indexing_embedding'
-  const triggerSource = options?.triggerSource || (isNvidia ? 'indexing_worker' : 'indexing_wave')
+  const triggerSource = options?.triggerSource || (isNvidiaInitial ? 'indexing_worker' : 'indexing_wave')
   const telemetryTotals = { tokens: 0, costUsd: 0 }
 
   await broadcastJobStatusChange({
@@ -89,7 +95,7 @@ export async function indexDocument(
     userId: authoritativeUserId,
     feature: featureName,
     status: 'indexing_started',
-    detail: `provider=${embeddingProvider}`,
+    detail: `provider=${activeProvider}`,
   })
 
   let completedCount = 0
@@ -118,167 +124,189 @@ export async function indexDocument(
     )
 
     validateChunksIntegrity(chunks)
-    const activeModelName = getActiveEmbeddingModelName()
-    const scopedChunks = chunks.map((c) => ({
-      ...c,
-      content_hash: scopeContentHashToModel(c.content_hash, activeModelName),
-    }))
-    totalChunksCount = scopedChunks.length
-    console.log(`[DocumentIndex] docId=${documentId} stage=chunking attempt=1 status=completed count=${scopedChunks.length}`)
+    totalChunksCount = chunks.length
+    console.log(`[DocumentIndex] docId=${documentId} stage=chunking attempt=1 status=completed count=${chunks.length}`)
 
-    if (scopedChunks.length === 0) {
+    if (chunks.length === 0) {
       console.warn(`[DocumentIndex] docId=${documentId} stage=chunking attempt=1 status=empty_document`)
       await markIndexingFailed(documentId, authoritativeUserId, token, 'Document text content is empty')
       return false
     }
 
-    const existingCheckpoints = await getEmbeddedChunkCheckpoints(documentId)
-    const pendingChunks = scopedChunks.filter((c) => {
-      const checkpoint = existingCheckpoints.get(c.chunk_index)
-      return !checkpoint || checkpoint.content_hash !== c.content_hash
-    })
-    completedCount = scopedChunks.length - pendingChunks.length
-
-    if (pendingChunks.length === 0) {
-      const finalized = await completeCheckpointedIndexing(documentId, authoritativeUserId, token, scopedChunks.length)
-      if (!finalized) {
-        console.warn(`[DocumentIndex] docId=${documentId} stage=finalize attempt=1 status=stale_aborted`)
-        return false
-      }
-      console.log(`[DocumentIndex] docId=${documentId} stage=finalize attempt=1 status=completed chunks=${scopedChunks.length} (from checkpoints)`)
-      return true
-    }
-
-    let effectiveApiKey = !isNvidia ? apiKeyOverride?.trim() || '' : ''
-    if (!isNvidia && !effectiveApiKey) {
+    let effectiveGeminiKey = apiKeyOverride?.trim() || ''
+    if (!effectiveGeminiKey) {
       try {
         const adminClient = getServiceRoleClient()
         const { data: ownerData } = await adminClient.auth.admin.getUserById(authoritativeUserId)
         const ownerByok = ownerData?.user?.app_metadata?.byok_gemini_key
         if (typeof ownerByok === 'string' && ownerByok.trim()) {
-          effectiveApiKey = ownerByok.trim()
+          effectiveGeminiKey = ownerByok.trim()
         }
       } catch {}
     }
 
-    const waveTokenBudget = isNvidia ? NVIDIA_WAVE_TOKEN_BUDGET : GEMINI_WAVE_TOKEN_BUDGET
-    const microBatchChunks = isNvidia ? NVIDIA_MICRO_BATCH_CHUNKS : GEMINI_MICRO_BATCH_CHUNKS
-    const interBatchDelayMs = isNvidia ? 0 : 250
+    const runProviderWave = async (targetProvider: EmbeddingProvider): Promise<boolean> => {
+      activeProvider = targetProvider
+      const isNvidia = targetProvider === 'nvidia'
+      const targetModelName = isNvidia ? getNvidiaEmbeddingModelName() : EMBEDDING_MODEL
+      const scopedChunks = chunks.map((c) => ({
+        ...c,
+        content_hash: scopeContentHashToModel(c.content_hash, targetModelName),
+      }))
 
-    const waveChunks: typeof pendingChunks = []
-    let waveTokens = 0
-    for (const chunk of pendingChunks) {
-      const chunkTokens = estimateChunkTokens(chunk.content)
-      if (waveChunks.length > 0 && waveTokens + chunkTokens > waveTokenBudget) {
-        break
-      }
-      waveChunks.push(chunk)
-      waveTokens += chunkTokens
-    }
+      const existingCheckpoints = await getEmbeddedChunkCheckpoints(documentId)
+      const pendingChunks = scopedChunks.filter((c) => {
+        const checkpoint = existingCheckpoints.get(c.chunk_index)
+        return !checkpoint || checkpoint.content_hash !== c.content_hash
+      })
+      completedCount = scopedChunks.length - pendingChunks.length
 
-    console.log(
-      `[DocumentIndex] docId=${documentId} provider=${embeddingProvider} stage=embedding attempt=1 status=started completed=${completedCount}/${chunks.length} waveChunks=${waveChunks.length} estTokens=${waveTokens}`
-    )
-
-    const indexingTelemetry: TelemetryContext = {
-      userId: authoritativeUserId,
-      documentId,
-      feature: featureName,
-      triggerSource,
-      billingTier: ownerTier,
-      isByok: Boolean(!isNvidia && effectiveApiKey),
-      _totals: telemetryTotals,
-    }
-
-    for (let i = 0; i < waveChunks.length; i += microBatchChunks) {
-      // Stop cleanly before serverless maxDuration terminates mid-batch with a dangling lock.
-      if (i > 0 && Date.now() - waveStartedAt >= maxWallTimeMs) {
-        const cooldownMsg = `Time-budgeted wave saved (${completedCount}/${chunks.length} chunks). Ready to resume next wave immediately.`
-        await pauseIndexingForCooldown(documentId, authoritativeUserId, token, cooldownMsg)
-        await broadcastJobStatusChange({
-          documentId,
-          userId: authoritativeUserId,
-          feature: featureName,
-          status: 'indexing_wave_paused',
-          detail: `${completedCount}/${chunks.length} chunks saved`,
-        })
-        console.log(
-          `[DocumentIndex] docId=${documentId} stage=wall_time_pause completed=${completedCount}/${chunks.length} elapsedMs=${Date.now() - waveStartedAt}`
-        )
+      if (pendingChunks.length === 0) {
+        const finalized = await completeCheckpointedIndexing(documentId, authoritativeUserId, token, scopedChunks.length)
+        if (!finalized) {
+          console.warn(`[DocumentIndex] docId=${documentId} stage=finalize attempt=1 status=stale_aborted`)
+          return false
+        }
+        console.log(`[DocumentIndex] docId=${documentId} stage=finalize attempt=1 status=completed chunks=${scopedChunks.length} (from checkpoints)`)
         return true
       }
 
-      const microBatch = waveChunks.slice(i, i + microBatchChunks)
-      const embeddingMap = await embedChunksConcurrently(
-        microBatch.map((c) => ({ chunk_index: c.chunk_index, content: c.content })),
-        doc.filename,
-        effectiveApiKey || undefined,
-        indexingTelemetry
+      const waveTokenBudget = isNvidia ? NVIDIA_WAVE_TOKEN_BUDGET : GEMINI_WAVE_TOKEN_BUDGET
+      const microBatchChunks = isNvidia ? NVIDIA_MICRO_BATCH_CHUNKS : GEMINI_MICRO_BATCH_CHUNKS
+      const interBatchDelayMs = isNvidia ? 0 : 250
+
+      const waveChunks: typeof pendingChunks = []
+      let waveTokens = 0
+      for (const chunk of pendingChunks) {
+        const chunkTokens = estimateChunkTokens(chunk.content)
+        if (waveChunks.length > 0 && waveTokens + chunkTokens > waveTokenBudget) {
+          break
+        }
+        waveChunks.push(chunk)
+        waveTokens += chunkTokens
+      }
+
+      console.log(
+        `[DocumentIndex] docId=${documentId} provider=${targetProvider} model=${targetModelName} stage=embedding attempt=1 status=started completed=${completedCount}/${chunks.length} waveChunks=${waveChunks.length} estTokens=${waveTokens}`
       )
 
-      const microPayload: ChunkInsertPayload[] = microBatch.map((c) => {
-        const vector = embeddingMap.get(c.chunk_index)
-        if (!vector) {
-          throw new Error(`Missing vector for chunk ${c.chunk_index}`)
-        }
-        validateEmbeddingVector(vector)
-        return {
-          page_start: c.page_start,
-          page_end: c.page_end,
-          chunk_index: c.chunk_index,
-          content: c.content,
-          content_hash: c.content_hash,
-          embedding: JSON.stringify(vector),
-          original_page_number: c.original_page_number ?? c.page_start,
-          original_page_index: c.original_page_index ?? Math.max(0, c.page_start - 1),
-          start_char_offset: c.start_char_offset ?? null,
-          end_char_offset: c.end_char_offset ?? null,
-          block_id: c.block_id ?? null,
-          source_locations: c.source_locations ?? [],
-          bounding_boxes: c.bounding_boxes ?? [],
-          extraction_method: c.extraction_method ?? null,
-        }
-      })
+      const indexingTelemetry: TelemetryContext = {
+        userId: authoritativeUserId,
+        documentId,
+        feature: featureName,
+        triggerSource,
+        billingTier: ownerTier,
+        isByok: Boolean(!isNvidia && effectiveGeminiKey),
+        _totals: telemetryTotals,
+      }
 
-      const waveSaved = await saveEmbeddedChunkWave(documentId, authoritativeUserId, token, microPayload)
-      if (!waveSaved) {
-        console.warn(`[DocumentIndex] docId=${documentId} stage=checkpoint status=stale_aborted`)
+      for (let i = 0; i < waveChunks.length; i += microBatchChunks) {
+        if (i > 0 && Date.now() - waveStartedAt >= maxWallTimeMs) {
+          const cooldownMsg = `Time-budgeted wave saved (${completedCount}/${chunks.length} chunks). Ready to resume next wave immediately.`
+          await pauseIndexingForCooldown(documentId, authoritativeUserId, token, cooldownMsg)
+          await broadcastJobStatusChange({
+            documentId,
+            userId: authoritativeUserId,
+            feature: featureName,
+            status: 'indexing_wave_paused',
+            detail: `${completedCount}/${chunks.length} chunks saved`,
+          })
+          console.log(
+            `[DocumentIndex] docId=${documentId} stage=wall_time_pause completed=${completedCount}/${chunks.length} elapsedMs=${Date.now() - waveStartedAt}`
+          )
+          return true
+        }
+
+        const microBatch = waveChunks.slice(i, i + microBatchChunks)
+        const embeddingMap = await embedChunksConcurrently(
+          microBatch.map((c) => ({ chunk_index: c.chunk_index, content: c.content })),
+          doc.filename,
+          !isNvidia ? effectiveGeminiKey || undefined : undefined,
+          indexingTelemetry,
+          { providerOverride: targetProvider }
+        )
+
+        const microPayload: ChunkInsertPayload[] = microBatch.map((c) => {
+          const vector = embeddingMap.get(c.chunk_index)
+          if (!vector) {
+            throw new Error(`Missing vector for chunk ${c.chunk_index}`)
+          }
+          validateEmbeddingVector(vector)
+          return {
+            page_start: c.page_start,
+            page_end: c.page_end,
+            chunk_index: c.chunk_index,
+            content: c.content,
+            content_hash: c.content_hash,
+            embedding: JSON.stringify(vector),
+            original_page_number: c.original_page_number ?? c.page_start,
+            original_page_index: c.original_page_index ?? Math.max(0, c.page_start - 1),
+            start_char_offset: c.start_char_offset ?? null,
+            end_char_offset: c.end_char_offset ?? null,
+            block_id: c.block_id ?? null,
+            source_locations: c.source_locations ?? [],
+            bounding_boxes: c.bounding_boxes ?? [],
+            extraction_method: c.extraction_method ?? null,
+          }
+        })
+
+        const waveSaved = await saveEmbeddedChunkWave(documentId, authoritativeUserId, token, microPayload)
+        if (!waveSaved) {
+          console.warn(`[DocumentIndex] docId=${documentId} stage=checkpoint status=stale_aborted`)
+          return false
+        }
+        completedCount += microBatch.length
+
+        if (interBatchDelayMs > 0 && i + microBatchChunks < waveChunks.length) {
+          await new Promise((r) => setTimeout(r, interBatchDelayMs))
+        }
+      }
+
+      if (completedCount < chunks.length) {
+        const pauseMsg = isNvidia
+          ? `Time-budgeted wave saved (${completedCount}/${chunks.length} chunks). Ready to resume next wave immediately.`
+          : `Partial vector index saved (${completedCount}/${chunks.length} chunks). Cooling down ~65s for Gemini 30k TPM limit before resuming.`
+        await pauseIndexingForCooldown(documentId, authoritativeUserId, token, pauseMsg)
+        console.log(`[DocumentIndex] docId=${documentId} stage=wave_pause completed=${completedCount}/${chunks.length}`)
+        return true
+      }
+
+      console.log(`[DocumentIndex] docId=${documentId} stage=finalize attempt=1 status=started`)
+      const committed = await completeCheckpointedIndexing(documentId, authoritativeUserId, token, chunks.length)
+
+      if (!committed) {
+        console.warn(`[DocumentIndex] docId=${documentId} stage=finalize attempt=1 status=stale_aborted`)
         return false
       }
-      completedCount += microBatch.length
 
-      if (interBatchDelayMs > 0 && i + microBatchChunks < waveChunks.length) {
-        await new Promise((r) => setTimeout(r, interBatchDelayMs))
-      }
-    }
+      await broadcastJobStatusChange({
+        documentId,
+        userId: authoritativeUserId,
+        feature: featureName,
+        status: 'indexing_completed',
+        detail: `${chunks.length} chunks indexed`,
+      })
 
-    if (completedCount < chunks.length) {
-      const pauseMsg = isNvidia
-        ? `Time-budgeted wave saved (${completedCount}/${chunks.length} chunks). Ready to resume next wave immediately.`
-        : `Partial vector index saved (${completedCount}/${chunks.length} chunks). Cooling down ~65s for Gemini 30k TPM limit before resuming.`
-      await pauseIndexingForCooldown(documentId, authoritativeUserId, token, pauseMsg)
-      console.log(`[DocumentIndex] docId=${documentId} stage=wave_pause completed=${completedCount}/${chunks.length}`)
+      console.log(`[DocumentIndex] docId=${documentId} stage=finalize attempt=1 status=completed chunks=${chunks.length}`)
       return true
     }
 
-    console.log(`[DocumentIndex] docId=${documentId} stage=finalize attempt=1 status=started`)
-    const committed = await completeCheckpointedIndexing(documentId, authoritativeUserId, token, chunks.length)
-
-    if (!committed) {
-      console.warn(`[DocumentIndex] docId=${documentId} stage=finalize attempt=1 status=stale_aborted`)
-      return false
+    try {
+      return await runProviderWave(activeProvider)
+    } catch (waveErr: unknown) {
+      if (
+        activeProvider === 'nvidia' &&
+        isNvidiaEmbeddingUnavailableError(waveErr) &&
+        hasGeminiEmbeddingFallback(effectiveGeminiKey)
+      ) {
+        console.warn(
+          `[DocumentIndex] docId=${documentId} NVIDIA embedding endpoint unavailable (${waveErr instanceof Error ? waveErr.message : String(waveErr)}). Failing over seamlessly to Gemini ${EMBEDDING_MODEL}.`
+        )
+        markNvidiaEmbeddingsDegraded()
+        return await runProviderWave('gemini')
+      }
+      throw waveErr
     }
-
-    await broadcastJobStatusChange({
-      documentId,
-      userId: authoritativeUserId,
-      feature: featureName,
-      status: 'indexing_completed',
-      detail: `${chunks.length} chunks indexed`,
-    })
-
-    console.log(`[DocumentIndex] docId=${documentId} stage=finalize attempt=1 status=completed chunks=${chunks.length}`)
-    return true
   } catch (err: unknown) {
     const rawErrMsg = err instanceof Error ? err.message : String(err || '')
     const lowerErr = rawErrMsg.toLowerCase()
@@ -288,7 +316,7 @@ export async function indexDocument(
       lowerErr.includes('embed_content_free_tier_requests')
 
     if (isPerMinuteTokenRateLimitError(err) || (isQuotaExhaustedError(err) && !isDailyLimit)) {
-      const providerLabel = isNvidia ? 'NVIDIA NIM' : 'Gemini'
+      const providerLabel = activeProvider === 'nvidia' ? 'NVIDIA NIM' : 'Gemini'
       const cooldownMsg = `Paused for ${providerLabel} 1-minute rate limit (${completedCount}/${totalChunksCount || '?'} chunks saved). Ready to resume after ~65s.`
       await pauseIndexingForCooldown(documentId, authoritativeUserId, token, cooldownMsg)
       await broadcastJobStatusChange({

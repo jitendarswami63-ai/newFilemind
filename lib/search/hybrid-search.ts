@@ -1,6 +1,9 @@
 import 'server-only'
 import { SupabaseClient } from '@supabase/supabase-js'
-import { embedSearchQuery, getActiveEmbeddingProvider } from '@/lib/ai/embeddings'
+import {
+  embedSearchQuery,
+  resolveEffectiveEmbeddingProvider,
+} from '@/lib/ai/embeddings'
 import { hasActiveBiometricLease } from '@/lib/auth/webauthn'
 import {
   SearchResultItem,
@@ -631,13 +634,13 @@ export async function executeHybridSearch(
     return []
   }
 
-  const embeddingProvider = getActiveEmbeddingProvider()
+  let embeddingProvider = resolveEffectiveEmbeddingProvider(options.apiKey).provider
   const filterDocId = options.documentId || null
-  const defaultMinSimilarity =
+  let defaultMinSimilarity =
     embeddingProvider === 'nvidia'
       ? NVIDIA_SEMANTIC_SIMILARITY_THRESHOLD
       : DEFAULT_SEMANTIC_SIMILARITY_THRESHOLD
-  const minSimilarity =
+  let minSimilarity =
     options.minSimilarity !== undefined
       ? options.minSimilarity
       : defaultMinSimilarity
@@ -687,6 +690,14 @@ export async function executeHybridSearch(
         feature: options.telemetry?.feature || 'semantic_search_embedding',
         documentId: options.telemetry?.documentId ?? filterDocId,
       })
+      embeddingProvider = resolveEffectiveEmbeddingProvider(options.apiKey).provider
+      defaultMinSimilarity =
+        embeddingProvider === 'nvidia'
+          ? NVIDIA_SEMANTIC_SIMILARITY_THRESHOLD
+          : DEFAULT_SEMANTIC_SIMILARITY_THRESHOLD
+      if (options.minSimilarity === undefined) {
+        minSimilarity = defaultMinSimilarity
+      }
     } catch (err) {
       console.warn(`[Search] Semantic query embedding failed, falling back to lexical-only:`, err)
     }
