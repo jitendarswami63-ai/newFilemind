@@ -212,7 +212,19 @@ async function runTests() {
   const serverErr = classifyProviderError({ status: 503, message: 'Service overloaded nvapi-secretKeyAbc1234567' })
   assert.strictEqual(serverErr.httpStatus, 503)
   assert.strictEqual(serverErr.isServerError, true)
+  assert.ok(!serverErr.errorSummary.includes('[object Object]'))
+  assert.ok(serverErr.errorSummary.includes('Service overloaded'))
+  assert.ok(serverErr.errorSummary.includes('nvapi-[REDACTED]'))
   assert.ok(!serverErr.errorSummary.includes('secretKeyAbc'))
+
+  const nvidiaObjErr = classifyProviderError({
+    status: 400,
+    message: '{"status":400,"title":"Bad Request","detail":"DEGRADED function cannot be invoked"}',
+  })
+  assert.strictEqual(nvidiaObjErr.httpStatus, 400)
+  assert.ok(!nvidiaObjErr.errorSummary.includes('[object Object]'))
+  assert.ok(nvidiaObjErr.errorSummary.includes('DEGRADED function cannot be invoked'))
+
   assert.ok(sanitizeErrorSummary('Bearer supersecretjwt1234567').includes('[REDACTED]'))
   console.log('PASS: 7. Provider error classifier & credential sanitization verified')
 

@@ -24,12 +24,45 @@ function toNonNegativeFloat(val: unknown): number | null {
  * Redacts potential API keys, bearer tokens, or oversized text from error summaries
  * so admin telemetry stays privacy-safe and credential-safe.
  */
+function extractRawErrorText(rawMessage: unknown): string {
+  if (typeof rawMessage === 'string') {
+    return rawMessage
+  }
+  if (rawMessage instanceof Error) {
+    return rawMessage.message || rawMessage.name || 'Provider error'
+  }
+  if (rawMessage && typeof rawMessage === 'object') {
+    const obj = rawMessage as Record<string, unknown>
+    const nestedErr =
+      obj.error && typeof obj.error === 'object'
+        ? (obj.error as Record<string, unknown>)
+        : null
+    const candidate =
+      (typeof obj.message === 'string' && obj.message.trim() ? obj.message : null) ??
+      (typeof obj.detail === 'string' && obj.detail.trim() ? obj.detail : null) ??
+      (typeof obj.error_summary === 'string' && obj.error_summary.trim() ? obj.error_summary : null) ??
+      (typeof obj.error === 'string' && obj.error.trim() ? obj.error : null) ??
+      (nestedErr && typeof nestedErr.message === 'string' && nestedErr.message.trim()
+        ? nestedErr.message
+        : null) ??
+      (typeof obj.title === 'string' && obj.title.trim() ? obj.title : null)
+
+    if (candidate) {
+      return typeof obj.status === 'number' && !candidate.includes(String(obj.status))
+        ? `HTTP ${obj.status}: ${candidate}`
+        : candidate
+    }
+    try {
+      const json = JSON.stringify(rawMessage)
+      if (json && json !== '{}') return json
+    } catch {}
+    return 'Unknown provider error'
+  }
+  return String(rawMessage ?? 'Unknown provider error')
+}
+
 export function sanitizeErrorSummary(rawMessage: unknown, maxLength = 220): string {
-  const str = typeof rawMessage === 'string'
-    ? rawMessage
-    : rawMessage instanceof Error
-      ? rawMessage.message
-      : String(rawMessage ?? 'Unknown provider error')
+  const str = extractRawErrorText(rawMessage)
 
   return str
     .replace(/AIza[0-9A-Za-z_-]{16,}/g, 'AIza[REDACTED]')
