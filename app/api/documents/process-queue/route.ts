@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import { after } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
+import { getUserByokKey } from '@/lib/security/byok-store'
 import { processUniversalFile } from '@/lib/files/processing-engine'
 import { isSameOrigin } from '@/lib/validation/origin'
 import { verifyVaultAccess } from '@/lib/auth/vault-mfa'
@@ -32,10 +33,7 @@ export async function POST(request: Request) {
   const user = auth.user
 
   const entitlements = await getServerUserEntitlements(user.id, user.user_metadata, false)
-  const byokApiKey =
-    typeof user.app_metadata?.byok_gemini_key === 'string' && user.app_metadata.byok_gemini_key.trim()
-      ? user.app_metadata.byok_gemini_key.trim()
-      : undefined
+  const byokApiKey = await getUserByokKey(user.id)
   const isStrictFreeByok = !entitlements.isPaidPlan && Boolean(byokApiKey)
 
   if (entitlements.hasAiFeatures) {

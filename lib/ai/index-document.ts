@@ -27,18 +27,27 @@ import {
 import { getNvidiaEmbeddingModelName } from './providers/provider-utils'
 
 import {
+  classifyEmbeddingFailure,
+  planTokenBudgetedBatches,
+  selectNextBatchSize,
+} from './embedding-scheduler'
+import {
   DEFAULT_VERCEL_INDEXING_WALL_TIME_MS,
   LOCAL_INDEXING_WALL_TIME_MS,
 } from './indexing-budget'
 import { broadcastJobStatusChange } from './telemetry/recorder'
 import { reconcileUserAiQuota } from './telemetry/quota'
 import { getServerUserTier } from '@/lib/subscription/plan-server'
+import { invalidateUserSearchCache } from '@/lib/search/search-cache'
+import { getUserByokKey } from '@/lib/security/byok-store'
 import type { BillingTier, TelemetryContext } from './providers/types'
 
-const GEMINI_WAVE_TOKEN_BUDGET = 20_000
+const GEMINI_WAVE_TOKEN_BUDGET = 28_000
 const NVIDIA_WAVE_TOKEN_BUDGET = 2_500_000
-const GEMINI_MICRO_BATCH_CHUNKS = 10
+const GEMINI_MICRO_BATCH_CHUNKS = 20
+const GEMINI_MICRO_BATCH_TOKENS = 12_000
 const NVIDIA_MICRO_BATCH_CHUNKS = 100
+const NVIDIA_MICRO_BATCH_TOKENS = 150_000
 const DEFAULT_WAVE_WALL_TIME_MS = 28_000
 
 export async function indexDocument(
@@ -135,14 +144,7 @@ export async function indexDocument(
 
     let effectiveGeminiKey = apiKeyOverride?.trim() || ''
     if (!effectiveGeminiKey) {
-      try {
-        const adminClient = getServiceRoleClient()
-        const { data: ownerData } = await adminClient.auth.admin.getUserById(authoritativeUserId)
-        const ownerByok = ownerData?.user?.app_metadata?.byok_gemini_key
-        if (typeof ownerByok === 'string' && ownerByok.trim()) {
-          effectiveGeminiKey = ownerByok.trim()
-        }
-      } catch {}
+      effectiveGeminiKey = (await getUserByokKey(authoritativeUserId)) || ''
     }
 
     const runProviderWave = async (targetProvider: EmbeddingProvider): Promise<boolean> => {
@@ -167,27 +169,25 @@ export async function indexDocument(
           console.warn(`[DocumentIndex] docId=${documentId} stage=finalize attempt=1 status=stale_aborted`)
           return false
         }
+        invalidateUserSearchCache(authoritativeUserId)
         console.log(`[DocumentIndex] docId=${documentId} stage=finalize attempt=1 status=completed chunks=${scopedChunks.length} (from checkpoints)`)
         return true
       }
 
       const waveTokenBudget = isNvidia ? NVIDIA_WAVE_TOKEN_BUDGET : GEMINI_WAVE_TOKEN_BUDGET
       const microBatchChunks = isNvidia ? NVIDIA_MICRO_BATCH_CHUNKS : GEMINI_MICRO_BATCH_CHUNKS
+      const microBatchTokens = isNvidia ? NVIDIA_MICRO_BATCH_TOKENS : GEMINI_MICRO_BATCH_TOKENS
       const interBatchDelayMs = isNvidia ? 0 : 250
 
-      const waveChunks: typeof pendingChunks = []
-      let waveTokens = 0
-      for (const chunk of pendingChunks) {
-        const chunkTokens = estimateChunkTokens(chunk.content)
-        if (waveChunks.length > 0 && waveTokens + chunkTokens > waveTokenBudget) {
-          break
-        }
-        waveChunks.push(chunk)
-        waveTokens += chunkTokens
-      }
+      const planned = planTokenBudgetedBatches(pendingChunks, {
+        maxChunksPerBatch: microBatchChunks,
+        maxTokensPerBatch: microBatchTokens,
+        maxWaveTokens: waveTokenBudget,
+        estimateTokens: estimateChunkTokens,
+      })
 
       console.log(
-        `[DocumentIndex] docId=${documentId} provider=${targetProvider} model=${targetModelName} stage=embedding attempt=1 status=started completed=${completedCount}/${chunks.length} waveChunks=${waveChunks.length} estTokens=${waveTokens}`
+        `[DocumentIndex] docId=${documentId} provider=${targetProvider} model=${targetModelName} stage=embedding attempt=1 status=started completed=${completedCount}/${chunks.length} waveChunks=${planned.totalChunks} batches=${planned.batches.length} estTokens=${planned.totalEstimatedTokens}`
       )
 
       const indexingTelemetry: TelemetryContext = {
@@ -200,8 +200,9 @@ export async function indexDocument(
         _totals: telemetryTotals,
       }
 
-      for (let i = 0; i < waveChunks.length; i += microBatchChunks) {
-        if (i > 0 && Date.now() - waveStartedAt >= maxWallTimeMs) {
+      let adaptiveChunkLimit = microBatchChunks
+      for (let bIdx = 0; bIdx < planned.batches.length; bIdx++) {
+        if (bIdx > 0 && Date.now() - waveStartedAt >= maxWallTimeMs) {
           const cooldownMsg = `Time-budgeted wave saved (${completedCount}/${chunks.length} chunks). Ready to resume next wave immediately.`
           await pauseIndexingForCooldown(documentId, authoritativeUserId, token, cooldownMsg)
           await broadcastJobStatusChange({
@@ -217,7 +218,7 @@ export async function indexDocument(
           return true
         }
 
-        const microBatch = waveChunks.slice(i, i + microBatchChunks)
+        const microBatch = planned.batches[bIdx].slice(0, adaptiveChunkLimit)
         const embeddingMap = await embedChunksConcurrently(
           microBatch.map((c) => ({ chunk_index: c.chunk_index, content: c.content })),
           doc.filename,
@@ -256,8 +257,9 @@ export async function indexDocument(
           return false
         }
         completedCount += microBatch.length
+        adaptiveChunkLimit = selectNextBatchSize(adaptiveChunkLimit, 'success', 2, microBatchChunks)
 
-        if (interBatchDelayMs > 0 && i + microBatchChunks < waveChunks.length) {
+        if (interBatchDelayMs > 0 && bIdx + 1 < planned.batches.length) {
           await new Promise((r) => setTimeout(r, interBatchDelayMs))
         }
       }
@@ -278,6 +280,8 @@ export async function indexDocument(
         console.warn(`[DocumentIndex] docId=${documentId} stage=finalize attempt=1 status=stale_aborted`)
         return false
       }
+
+      invalidateUserSearchCache(authoritativeUserId)
 
       await broadcastJobStatusChange({
         documentId,
@@ -308,16 +312,17 @@ export async function indexDocument(
       throw waveErr
     }
   } catch (err: unknown) {
-    const rawErrMsg = err instanceof Error ? err.message : String(err || '')
-    const lowerErr = rawErrMsg.toLowerCase()
-    const isDailyLimit =
-      lowerErr.includes('per day limit') ||
-      lowerErr.includes('daily limit') ||
-      lowerErr.includes('embed_content_free_tier_requests')
+    const failure = classifyEmbeddingFailure(err)
+    const isDailyLimit = failure.kind === 'quota_daily'
 
-    if (isPerMinuteTokenRateLimitError(err) || (isQuotaExhaustedError(err) && !isDailyLimit)) {
+    if (
+      failure.kind === 'rate_limit_minute' ||
+      isPerMinuteTokenRateLimitError(err) ||
+      (isQuotaExhaustedError(err) && !isDailyLimit)
+    ) {
       const providerLabel = activeProvider === 'nvidia' ? 'NVIDIA NIM' : 'Gemini'
-      const cooldownMsg = `Paused for ${providerLabel} 1-minute rate limit (${completedCount}/${totalChunksCount || '?'} chunks saved). Ready to resume after ~65s.`
+      const waitSeconds = failure.retryAfterMs ? Math.max(5, Math.ceil(failure.retryAfterMs / 1000)) : 65
+      const cooldownMsg = `Paused for ${providerLabel} 1-minute rate limit (${completedCount}/${totalChunksCount || '?'} chunks saved). Ready to resume after ~${waitSeconds}s.`
       await pauseIndexingForCooldown(documentId, authoritativeUserId, token, cooldownMsg)
       await broadcastJobStatusChange({
         documentId,
@@ -326,7 +331,7 @@ export async function indexDocument(
         status: 'indexing_rate_limit_paused',
         detail: cooldownMsg,
       })
-      console.warn(`[DocumentIndex] docId=${documentId} stage=rate_limit_pause completed=${completedCount}/${totalChunksCount}`)
+      console.warn(`[DocumentIndex] docId=${documentId} stage=rate_limit_pause completed=${completedCount}/${totalChunksCount} waitSeconds=${waitSeconds}`)
       return false
     }
 

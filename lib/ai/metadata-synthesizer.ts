@@ -186,7 +186,14 @@ async function generateStructuredJsonWithTelemetry<T>({
 
   for (let modelIdx = 0; modelIdx < candidateModels.length; modelIdx++) {
     const model = candidateModels[modelIdx]
-    if (totalBudgetMs && Date.now() - startedAt >= totalBudgetMs) {
+    const remainingBeforeAttempt = totalBudgetMs ? totalBudgetMs - (Date.now() - startedAt) : perModelTimeoutMs
+    if (totalBudgetMs && remainingBeforeAttempt <= 0) {
+      break
+    }
+    if (modelIdx > 0 && totalBudgetMs && remainingBeforeAttempt < 4_000) {
+      console.warn(
+        `[MetadataSynthesizer] Skipping fallback model ${model} (${feature}) — only ${remainingBeforeAttempt}ms budget remaining.`
+      )
       break
     }
 
@@ -488,7 +495,7 @@ export async function analyzeImageWithGemini({
     systemInstruction:
       'You are an authoritative vision and document OCR intelligence model. Output strictly valid JSON matching the schema.',
     responseSchema: IMAGE_AI_RESPONSE_SCHEMA,
-    perModelTimeoutMs: 14_000,
+    perModelTimeoutMs: 20_000,
     totalBudgetMs: 36_000,
     feature: 'image_ocr_analysis',
     telemetry,

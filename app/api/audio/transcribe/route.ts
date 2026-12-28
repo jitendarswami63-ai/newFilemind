@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { isSameOrigin } from '@/lib/validation/origin'
+import { enforceRateLimit, rateLimitErrorResponse } from '@/lib/security/rate-limit'
+import { getUserByokKey } from '@/lib/security/byok-store'
 import { getServerUserEntitlements } from '@/lib/subscription/plan-server'
 import { reconcileUserAiQuota, reserveUserAiQuota } from '@/lib/ai/telemetry/quota'
 import { createTelemetryRequestId } from '@/lib/ai/telemetry/recorder'
@@ -31,11 +33,13 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
 
+    const rateLimit = await enforceRateLimit('audio_transcribe', 'user', user.id)
+    if (!rateLimit.allowed) {
+      return rateLimitErrorResponse(rateLimit)
+    }
+
     const entitlements = await getServerUserEntitlements(user.id, user.user_metadata, false)
-    const byokApiKey =
-      typeof user.app_metadata?.byok_gemini_key === 'string' && user.app_metadata.byok_gemini_key.trim()
-        ? user.app_metadata.byok_gemini_key.trim()
-        : undefined
+    const byokApiKey = await getUserByokKey(user.id)
     const isStrictFreeByok = !entitlements.isPaidPlan && Boolean(byokApiKey)
 
     const requestId = createTelemetryRequestId()

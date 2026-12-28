@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import { after } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
+import { getUserByokKey } from '@/lib/security/byok-store'
 import { processUniversalFile } from '@/lib/files/processing-engine'
 import { isSameOrigin } from '@/lib/validation/origin'
 import { verifyVaultAccess } from '@/lib/auth/vault-mfa'
@@ -11,6 +12,7 @@ import { detectFileFormat } from '@/lib/files/file-types'
 import { PDFDocument } from 'pdf-lib'
 
 import { isFreeTierStorageDocument } from '@/lib/ai/indexing-budget'
+import { invalidateUserSearchCache } from '@/lib/search/search-cache'
 
 export const maxDuration = 60
 export const dynamic = 'force-dynamic'
@@ -47,10 +49,7 @@ export async function POST(
   }
 
   const entitlements = await getServerUserEntitlements(user.id, user.user_metadata, false)
-  const byokApiKey =
-    typeof user.app_metadata?.byok_gemini_key === 'string' && user.app_metadata.byok_gemini_key.trim()
-      ? user.app_metadata.byok_gemini_key.trim()
-      : undefined
+  const byokApiKey = await getUserByokKey(user.id)
 
   const isPending = doc.status === 'pending'
   const isFailed = doc.status === 'failed'
@@ -293,6 +292,8 @@ export async function POST(
   after(async () => {
     await processUniversalFile(id, undefined, byokApiKey, { isManualRetry: true })
   })
+
+  invalidateUserSearchCache(user.id)
 
   return NextResponse.json({
     success: true,

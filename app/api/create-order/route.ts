@@ -4,6 +4,7 @@ import { PLAN_CONFIGS, STORAGE_PACKS } from '@/lib/subscription/plans'
 import { getLivePlanConfigs } from '@/lib/subscription/dynamic-plans'
 import { createClient } from '@/lib/supabase/server'
 import { isSameOrigin } from '@/lib/validation/origin'
+import { enforceRateLimit, rateLimitErrorResponse } from '@/lib/security/rate-limit'
 
 export const dynamic = 'force-dynamic'
 
@@ -27,6 +28,11 @@ export async function POST(req: Request) {
         },
         { status: 401 }
       )
+    }
+
+    const rateLimit = await enforceRateLimit('payment_create_order', 'user', user.id)
+    if (!rateLimit.allowed) {
+      return rateLimitErrorResponse(rateLimit)
     }
 
     const body = (await req.json().catch(() => ({}))) as Record<string, unknown>

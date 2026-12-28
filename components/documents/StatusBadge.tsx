@@ -11,6 +11,7 @@ interface StatusBadgeProps {
   embeddingStatus?: 'pending' | 'processing' | 'completed' | 'failed' | null
   processingStage?: string | null
   isStalled?: boolean
+  isIndexingStalled?: boolean
   tags?: string[] | null
   extractedData?: Record<string, unknown> | null
 }
@@ -20,6 +21,7 @@ export const StatusBadge = React.memo(function StatusBadge({
   embeddingStatus,
   processingStage,
   isStalled = false,
+  isIndexingStalled = false,
   tags,
   extractedData,
 }: StatusBadgeProps) {
@@ -27,10 +29,8 @@ export const StatusBadge = React.memo(function StatusBadge({
     status === 'completed' &&
     isFreeTierStorageDocument({ tags, extractedData })
   const isIndexingFailed = !isFreeTierStorage && status === 'completed' && embeddingStatus === 'failed'
-  const isIndexingProcessing =
-    !isFreeTierStorage &&
-    status === 'completed' &&
-    (embeddingStatus === 'processing' || embeddingStatus === 'pending')
+  const isIndexingPending = !isFreeTierStorage && status === 'completed' && embeddingStatus === 'pending'
+  const isIndexingProcessing = !isFreeTierStorage && status === 'completed' && embeddingStatus === 'processing'
   const isExtractionStalled = status === 'processing' && isStalled
 
   const pausedPages = getPausedCheckpointPageCount(processingStage)
@@ -78,16 +78,28 @@ export const StatusBadge = React.memo(function StatusBadge({
       dotColor: 'bg-[#1E7E34]',
       isSpinning: false,
     },
+    indexing_pending: {
+      label: 'Indexing Queued',
+      className: 'bg-[#FEF8EC] text-[#B45309] border-[#FDE68A]',
+      dotColor: 'bg-[#D97706]',
+      isSpinning: false,
+    },
     indexing_processing: {
       label: 'Generating embeddings...',
       className: 'bg-[#FAF5EC] text-[#856837] border-[#E5DED1]',
       dotColor: '',
       isSpinning: true,
     },
-    indexing_failed: {
-      label: 'Indexing Failed',
+    indexing_stalled: {
+      label: 'Indexing Stalled',
       className: 'bg-[#FEF8EC] text-[#B45309] border-[#FDE68A]',
       dotColor: 'bg-[#D97706]',
+      isSpinning: false,
+    },
+    indexing_failed: {
+      label: 'Indexing Failed',
+      className: 'bg-[#FDF2F2] text-[#B91C1C] border-[#F8D7DA]',
+      dotColor: 'bg-[#DC2626]',
       isSpinning: false,
     },
     failed: {
@@ -104,7 +116,9 @@ export const StatusBadge = React.memo(function StatusBadge({
   } else if (isIndexingFailed) {
     configKey = 'indexing_failed'
   } else if (isIndexingProcessing) {
-    configKey = 'indexing_processing'
+    configKey = isIndexingStalled ? 'indexing_stalled' : 'indexing_processing'
+  } else if (isIndexingPending) {
+    configKey = 'indexing_pending'
   } else if (isExtractionStalled) {
     configKey = 'extraction_stalled'
   }

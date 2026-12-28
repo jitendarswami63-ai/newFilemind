@@ -5,10 +5,15 @@ import {
   getServerUserTier,
   downgradeUserToFree,
   getAuthoritativeBillingContext,
-  getSubscriptionAdminClient,
 } from '@/lib/subscription/plan-server'
 import { PLAN_CONFIGS } from '@/lib/subscription/plans'
 import { isSameOrigin } from '@/lib/validation/origin'
+import {
+  saveUserByokKey,
+  deleteUserByokKey,
+  getUserByokMetadata,
+} from '@/lib/security/byok-store'
+import { isByokEncryptionConfigured } from '@/lib/security/byok-crypto'
 
 export const dynamic = 'force-dynamic'
 export const revalidate = 0
@@ -36,10 +41,11 @@ export async function GET() {
       return response
     }
 
-    const [tier, entitlements, billingContext] = await Promise.all([
+    const [tier, entitlements, billingContext, byokMeta] = await Promise.all([
       getServerUserTier(user),
       getServerUserEntitlements(user.id, null),
       getAuthoritativeBillingContext(user.id),
+      getUserByokMetadata(user.id),
     ])
 
     const response = NextResponse.json({
@@ -54,7 +60,9 @@ export async function GET() {
       entitlements,
       billing_history: billingContext.billingHistory,
       purchased_storage_packs: billingContext.purchasedStoragePacks,
-      byok_configured: billingContext.byokConfigured,
+      byok_configured: byokMeta.configured || billingContext.byokConfigured,
+      byok_key_hint: byokMeta.keyHint,
+      byok_updated_at: byokMeta.updatedAt,
       renewal_date: entitlements.renewalDate,
       activated_at: entitlements.activatedAt,
     })
@@ -107,47 +115,34 @@ export async function POST(req: Request) {
         return NextResponse.json({ error: 'Invalid Gemini API key provided' }, { status: 400 })
       }
 
-      const admin = getSubscriptionAdminClient()
-      const { data: freshUser } = await admin.auth.admin.getUserById(user.id)
-      const currentAppMeta = (freshUser?.user?.app_metadata || {}) as Record<string, unknown>
+      if (!isByokEncryptionConfigured()) {
+        return NextResponse.json(
+          {
+            error: 'BYOK encrypted storage is not configured on the server.',
+            code: 'BYOK_ENCRYPTION_UNAVAILABLE',
+          },
+          { status: 503 }
+        )
+      }
 
-      await admin.auth.admin.updateUserById(user.id, {
-        app_metadata: {
-          ...currentAppMeta,
-          byok_gemini_key: apiKey.trim(),
-          byok_configured: true,
-          byok_updated_at: new Date().toISOString(),
-        },
-      })
+      const savedMeta = await saveUserByokKey(user.id, apiKey.trim())
 
       return NextResponse.json({
         success: true,
-        message: 'Gemini BYOK key configured securely for your account.',
+        message: 'Gemini BYOK key encrypted and configured securely for your account.',
+        byok_configured: savedMeta.configured,
+        byok_key_hint: savedMeta.keyHint,
       })
     }
 
     if (action === 'remove_byok') {
-      const admin = getSubscriptionAdminClient()
-      const { data: freshUser } = await admin.auth.admin.getUserById(user.id)
-      const currentAppMeta = (freshUser?.user?.app_metadata || {}) as Record<string, unknown>
-      const updatedAppMeta = { ...currentAppMeta }
-      delete updatedAppMeta.byok_gemini_key
-      delete updatedAppMeta.byok_configured
-      delete updatedAppMeta.byok_updated_at
-
-      const currentUserMeta = (freshUser?.user?.user_metadata || {}) as Record<string, unknown>
-      const cleanedUserMeta = { ...currentUserMeta }
-      delete cleanedUserMeta.byok_gemini_key
-      delete cleanedUserMeta.byok_updated_at
-
-      await admin.auth.admin.updateUserById(user.id, {
-        app_metadata: updatedAppMeta,
-        user_metadata: cleanedUserMeta,
-      })
+      await deleteUserByokKey(user.id)
 
       return NextResponse.json({
         success: true,
         message: 'BYOK Gemini key removed.',
+        byok_configured: false,
+        byok_key_hint: null,
       })
     }
 

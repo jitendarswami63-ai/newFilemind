@@ -43,7 +43,14 @@ export async function updateSession(request: NextRequest) {
     }
   )
 
-  await supabase.auth.getClaims()
+  try {
+    await supabase.auth.getClaims()
+  } catch (err) {
+    console.warn(
+      '[Supabase Proxy] Failed to parse or verify auth claims:',
+      err instanceof Error ? err.message : 'Unknown error'
+    )
+  }
 
   return supabaseResponse
 }

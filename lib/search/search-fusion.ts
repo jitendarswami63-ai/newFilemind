@@ -32,6 +32,7 @@ export interface SearchResultItem {
 export interface HybridSearchOptions {
   limit?: number
   documentId?: string
+  userId?: string
   minSimilarity?: number
   deduplicateByDocument?: boolean
   enableSemantic?: boolean

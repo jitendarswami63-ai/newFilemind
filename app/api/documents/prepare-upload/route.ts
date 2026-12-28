@@ -7,6 +7,7 @@ import { getServerUserEntitlements } from '@/lib/subscription/plan-server'
 import { formatBytes } from '@/lib/subscription/plans'
 import { storageService } from '@/lib/storage/storage-service'
 import { detectFileFormat, isDangerousFile } from '@/lib/files/file-types'
+import { enforceRateLimit, rateLimitErrorResponse } from '@/lib/security/rate-limit'
 
 export const dynamic = 'force-dynamic'
 
@@ -31,6 +32,11 @@ export async function POST(request: Request) {
     )
   }
   const user = auth.user!
+
+  const rateLimit = await enforceRateLimit('upload_prepare', 'user', user.id)
+  if (!rateLimit.allowed) {
+    return rateLimitErrorResponse(rateLimit)
+  }
 
   let body: PrepareUploadBody
   try {
@@ -91,19 +97,32 @@ export async function POST(request: Request) {
   const documentId = crypto.randomUUID()
   const storagePath = `${user.id}/${documentId}/${sanitized}`
 
-  let uploadUrl: string | null = null
-  let uploadMethod = 'POST'
-  let storageProvider: 'r2' | 'supabase' = 'supabase'
+  // Enforce Cloudflare R2 for ALL new document uploads — never fall back silently to Supabase Storage.
+  if (!storageService.isR2Enabled()) {
+    return NextResponse.json(
+      {
+        error: 'Cloudflare R2 storage is not configured. New document uploads are temporarily unavailable.',
+        code: 'R2_STORAGE_UNAVAILABLE',
+      },
+      { status: 503 }
+    )
+  }
 
-  if (storageService.isR2Enabled()) {
-    try {
-      const signedUpload = await storageService.getSignedUploadUrl(storagePath, normalizedMimeType, 900)
-      uploadUrl = signedUpload.uploadUrl
-      uploadMethod = signedUpload.method
-      storageProvider = 'r2'
-    } catch (e) {
-      console.warn('[PrepareUpload] R2 presigned upload URL error, falling back to Supabase:', e)
-    }
+  let uploadUrl: string
+  let uploadMethod: string
+  try {
+    const signedUpload = await storageService.getSignedUploadUrl(storagePath, normalizedMimeType, 900)
+    uploadUrl = signedUpload.uploadUrl
+    uploadMethod = signedUpload.method
+  } catch (e) {
+    console.error('[PrepareUpload] R2 presigned upload URL generation failed:', e instanceof Error ? e.message : 'Unknown error')
+    return NextResponse.json(
+      {
+        error: 'Failed to prepare Cloudflare R2 upload URL. Please try again.',
+        code: 'R2_PRESIGN_FAILED',
+      },
+      { status: 502 }
+    )
   }
 
   return NextResponse.json({
@@ -111,7 +130,7 @@ export async function POST(request: Request) {
     storagePath,
     uploadUrl,
     uploadMethod,
-    storageProvider,
+    storageProvider: 'r2',
     fileCategory: detectedFormat.category,
     mimeType: normalizedMimeType,
     entitlements,

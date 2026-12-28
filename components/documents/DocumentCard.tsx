@@ -10,6 +10,7 @@ import { ArrowUpRight, Trash2, Loader2, Zap, Lock, Share2, RotateCcw } from 'luc
 import { prefetchSignedUrl } from '@/lib/viewer/signed-url-cache'
 import { getFileIconForFilename } from '@/lib/files/file-icons'
 import { isExtractionStalledForUi } from '@/lib/ai/extraction-budget'
+import { isFreeTierStorageDocument, isIndexingLockExpired } from '@/lib/ai/indexing-budget'
 
 const ShareModal = dynamic(
   () => import('@/components/documents/ShareModal').then((m) => m.ShareModal),
@@ -59,10 +60,13 @@ export const DocumentCard = React.memo(function DocumentCard({
       const res = await fetch(`/api/documents/${document.id}`, {
         method: 'DELETE',
       })
-      if (!res.ok) throw new Error('Failed to delete')
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}))
+        throw new Error(data.error || 'Failed to delete')
+      }
       onDeleted?.(document.id)
-    } catch {
-      alert('Deletion failed. Please try again.')
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Deletion failed. Please try again.')
       setDeleting(false)
     }
   }
@@ -77,7 +81,27 @@ export const DocumentCard = React.memo(function DocumentCard({
       nowMs,
     })
 
-  const canRetry = document.status === 'failed' || isStalled
+  const isFreeTierPlaceholder =
+    document.status === 'completed' &&
+    isFreeTierStorageDocument({ tags: document.tags, extractedData: document.extracted_data })
+
+  const isIndexingFailed =
+    !isFreeTierPlaceholder &&
+    document.status === 'completed' &&
+    document.embedding_status === 'failed'
+
+  const isIndexingStalled =
+    nowMs > 0 &&
+    !isFreeTierPlaceholder &&
+    document.status === 'completed' &&
+    document.embedding_status === 'processing' &&
+    isIndexingLockExpired(document.embedding_locked_at, nowMs)
+
+  const canRetry =
+    document.status === 'failed' ||
+    isStalled ||
+    isIndexingFailed ||
+    isIndexingStalled
 
   const handleRetry = async (e: React.MouseEvent) => {
     e.preventDefault()
@@ -120,7 +144,7 @@ export const DocumentCard = React.memo(function DocumentCard({
       href={`/documents/${document.id}`}
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}
-      className="group relative flex flex-col justify-between rounded-2xl p-5 bg-[#FFFCF5] border border-[#E5DED1] hover:border-[#C5A878] hover:shadow-sm transition-all duration-200 overflow-hidden shadow-2xs"
+      className="group relative h-full flex flex-col justify-between rounded-2xl p-5 bg-[#FFFCF5] border border-[#E5DED1] hover:border-[#C5A878] hover:shadow-sm transition-all duration-200 overflow-hidden shadow-2xs"
     >
       <div>
         <div className="flex items-start justify-between gap-2 mb-3.5">
@@ -140,6 +164,7 @@ export const DocumentCard = React.memo(function DocumentCard({
               embeddingStatus={document.embedding_status}
               processingStage={document.processing_stage}
               isStalled={isStalled}
+              isIndexingStalled={isIndexingStalled}
               tags={document.tags}
               extractedData={document.extracted_data}
             />
@@ -209,6 +234,12 @@ export const DocumentCard = React.memo(function DocumentCard({
         {document.status === 'failed' && document.error_message && (
           <p className="text-[11px] text-[#B91C1C] line-clamp-2 leading-relaxed mb-1.5">
             {document.error_message}
+          </p>
+        )}
+
+        {(isIndexingFailed || isIndexingStalled) && document.embedding_error && (
+          <p className="text-[11px] text-[#B45309] line-clamp-2 leading-relaxed mb-1.5">
+            {document.embedding_error}
           </p>
         )}
 

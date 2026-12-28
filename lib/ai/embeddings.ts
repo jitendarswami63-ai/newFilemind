@@ -8,6 +8,7 @@ import {
   recordAiAttempt,
   startAiAttempt,
 } from './telemetry/recorder.ts'
+import { getTelemetryAdminClient, isMissingMigrationError } from './telemetry/supabase-admin.ts'
 import {
   classifyProviderError,
   extractGeminiUsageMetadata,
@@ -34,15 +35,101 @@ export {
   type EmbeddingProvider,
 }
 
-const NVIDIA_EMBED_COOLDOWN_MS = 5 * 60 * 1000
-let nvidiaEmbedDegradedUntilMs = 0
+const NVIDIA_EMBED_COOLDOWN_MS = 30 * 60 * 1000
+const NVIDIA_HEALTH_CHECK_TTL_MS = 10 * 60 * 1000
+
+interface GlobalEmbeddingState {
+  nvidiaDegradedUntilMs: number
+  nvidiaHealthCheckedAtMs: number
+  nvidiaHealthCheckPromise: Promise<void> | null
+  queryCache: Map<string, CacheEntry>
+  inFlightQueries: Map<string, Promise<number[]>>
+}
+
+const GLOBAL_EMBED_STATE_KEY = '__filemindEmbeddingRuntimeState'
+
+function getGlobalEmbeddingState(): GlobalEmbeddingState {
+  const g = globalThis as unknown as Record<string, GlobalEmbeddingState | undefined>
+  if (!g[GLOBAL_EMBED_STATE_KEY]) {
+    g[GLOBAL_EMBED_STATE_KEY] = {
+      nvidiaDegradedUntilMs: 0,
+      nvidiaHealthCheckedAtMs: 0,
+      nvidiaHealthCheckPromise: null,
+      queryCache: new Map<string, CacheEntry>(),
+      inFlightQueries: new Map<string, Promise<number[]>>(),
+    }
+  }
+  return g[GLOBAL_EMBED_STATE_KEY]!
+}
 
 export function markNvidiaEmbeddingsDegraded(): void {
-  nvidiaEmbedDegradedUntilMs = Date.now() + NVIDIA_EMBED_COOLDOWN_MS
+  getGlobalEmbeddingState().nvidiaDegradedUntilMs = Date.now() + NVIDIA_EMBED_COOLDOWN_MS
 }
 
 export function isNvidiaEmbeddingsDegraded(nowMs: number = Date.now()): boolean {
-  return nowMs < nvidiaEmbedDegradedUntilMs
+  return nowMs < getGlobalEmbeddingState().nvidiaDegradedUntilMs
+}
+
+/**
+ * Checks recent `ai_usage_events` ONCE per 10 minutes on cold start when NVIDIA is the primary
+ * embedding provider so an active NVIDIA outage never stalls a live user search with a cold timeout.
+ */
+async function syncNvidiaHealthFromTelemetryOnce(): Promise<void> {
+  const state = getGlobalEmbeddingState()
+  const now = Date.now()
+  if (now < state.nvidiaDegradedUntilMs) return
+  if (now - state.nvidiaHealthCheckedAtMs < NVIDIA_HEALTH_CHECK_TTL_MS) return
+
+  if (state.nvidiaHealthCheckPromise) {
+    return state.nvidiaHealthCheckPromise
+  }
+
+  state.nvidiaHealthCheckPromise = (async () => {
+    try {
+      const admin = getTelemetryAdminClient()
+      if (!admin) return
+      const windowIso = new Date(Date.now() - 30 * 60 * 1000).toISOString()
+      const { data, error } = await admin
+        .from('ai_usage_events')
+        .select('request_status, error_code, http_status, created_at')
+        .eq('provider', 'nvidia')
+        .ilike('feature', '%embed%')
+        .gte('created_at', windowIso)
+        .order('created_at', { ascending: false })
+        .limit(4)
+
+      if (error) {
+        if (!isMissingMigrationError(error)) {
+          console.warn('[Embedding] Health probe skipped:', error.message)
+        }
+        return
+      }
+
+      if (Array.isArray(data) && data.length > 0) {
+        const hasRecentSuccess = data.some((r) => r.request_status === 'completed')
+        const consecutiveRecentFailures = data.filter(
+          (r) =>
+            r.request_status === 'failed' &&
+            (r.error_code === 'TIMEOUT' ||
+              r.http_status === 400 ||
+              r.http_status === 404 ||
+              r.http_status === 410 ||
+              (typeof r.http_status === 'number' && r.http_status >= 500))
+        ).length
+
+        if (!hasRecentSuccess && consecutiveRecentFailures >= 2) {
+          markNvidiaEmbeddingsDegraded()
+        }
+      }
+    } catch {
+      // Non-fatal
+    } finally {
+      state.nvidiaHealthCheckedAtMs = Date.now()
+      state.nvidiaHealthCheckPromise = null
+    }
+  })()
+
+  return state.nvidiaHealthCheckPromise
 }
 
 export function hasGeminiEmbeddingFallback(apiKeyOverride?: string): boolean {
@@ -106,9 +193,34 @@ interface CacheEntry {
   createdAt: number
 }
 
-const queryEmbeddingCache = new Map<string, CacheEntry>()
+function dispatchTelemetryTask(
+  telemetry: TelemetryContext | undefined,
+  task: () => Promise<void>
+): void {
+  const promise = task().catch(() => {})
+  if (telemetry?._pendingTelemetry) {
+    telemetry._pendingTelemetry.push(promise)
+  }
+}
 
-const inFlightQueryRequests = new Map<string, Promise<number[]>>()
+const queryEmbeddingCache = getGlobalEmbeddingState().queryCache
+
+const inFlightQueryRequests = getGlobalEmbeddingState().inFlightQueries
+
+export function hasCachedQueryEmbedding(query: string, apiKeyOverride?: string): boolean {
+  const cleanQuery = query.trim()
+  if (!cleanQuery) return false
+  try {
+    const resolved = resolveEffectiveEmbeddingProvider(apiKeyOverride)
+    const primaryKey = generateQueryCacheKey(cleanQuery, resolved.modelName)
+    if (getCachedQueryEmbedding(primaryKey)) return true
+    if (resolved.provider === 'nvidia' && hasGeminiEmbeddingFallback(apiKeyOverride)) {
+      const geminiKey = generateQueryCacheKey(cleanQuery, EMBEDDING_MODEL)
+      if (getCachedQueryEmbedding(geminiKey)) return true
+    }
+  } catch {}
+  return false
+}
 
 export function generateQueryCacheKey(query: string, modelOverride?: string): string {
   const normalized = query.trim().toLowerCase().replace(/\s+/g, ' ')
@@ -297,6 +409,7 @@ async function callEmbedWithRetry(
   const triggerSource = telemetry?.triggerSource || feature
   const isByok = Boolean(telemetry?.isByok || (apiKeyOverride && apiKeyOverride.trim().length > 0))
   const requestId = createTelemetryRequestId(telemetry?.requestId)
+  const deferTelemetry = Boolean(telemetry?._deferTelemetry)
   let attemptCount = 0
   let lastError: unknown = null
 
@@ -305,24 +418,26 @@ async function callEmbedWithRetry(
     for (let attempt = 0; attempt < 2; attempt++) {
       attemptCount += 1
       const attemptNumber = (telemetry?.attemptOffset ?? 0) + attemptCount
-      const isFallback = modelIdx > 0
+      const isFallback = modelIdx > 0 || Boolean(telemetry?.isCrossProviderFallback)
       const startedAt = Date.now()
 
-      await startAiAttempt({
-        requestId,
-        attemptNumber,
-        userId: telemetry?.userId,
-        documentId: telemetry?.documentId,
-        billingTier: telemetry?.billingTier,
-        provider: 'gemini',
-        requestedModel,
-        actualModel: modelName,
-        feature,
-        operationType: 'embed_content',
-        triggerSource,
-        isFallback,
-        isByok,
-      })
+      if (!deferTelemetry) {
+        await startAiAttempt({
+          requestId,
+          attemptNumber,
+          userId: telemetry?.userId,
+          documentId: telemetry?.documentId,
+          billingTier: telemetry?.billingTier,
+          provider: 'gemini',
+          requestedModel,
+          actualModel: modelName,
+          feature,
+          operationType: 'embed_content',
+          triggerSource,
+          isFallback,
+          isByok,
+        })
+      }
 
       try {
         const response = await client.models.embedContent({
@@ -343,27 +458,74 @@ async function callEmbedWithRetry(
         }
 
         const validated = validateEmbeddingVector(values)
-        const outcome = await recordAiAttempt({
-          requestId,
-          attemptNumber,
-          userId: telemetry?.userId,
-          documentId: telemetry?.documentId,
-          billingTier: telemetry?.billingTier,
-          provider: 'gemini',
-          requestedModel,
-          actualModel: modelName,
-          feature,
-          operationType: 'embed_content',
-          triggerSource,
-          isFallback,
-          isByok,
-          requestStatus: 'completed',
-          usage,
-          durationMs,
-        })
-        if (telemetry?._totals) {
-          telemetry._totals.tokens += outcome.totalTokens
-          telemetry._totals.costUsd += outcome.estimatedCostUsd ?? 0
+        if (deferTelemetry) {
+          if (telemetry?._totals) {
+            telemetry._totals.tokens += Math.max(
+              0,
+              usage.totalTokens ?? usage.embeddingTokens ?? usage.inputTokens ?? 0
+            )
+          }
+          dispatchTelemetryTask(telemetry, async () => {
+            await startAiAttempt({
+              requestId,
+              attemptNumber,
+              userId: telemetry?.userId,
+              documentId: telemetry?.documentId,
+              billingTier: telemetry?.billingTier,
+              provider: 'gemini',
+              requestedModel,
+              actualModel: modelName,
+              feature,
+              operationType: 'embed_content',
+              triggerSource,
+              isFallback,
+              isByok,
+            })
+            const outcome = await recordAiAttempt({
+              requestId,
+              attemptNumber,
+              userId: telemetry?.userId,
+              documentId: telemetry?.documentId,
+              billingTier: telemetry?.billingTier,
+              provider: 'gemini',
+              requestedModel,
+              actualModel: modelName,
+              feature,
+              operationType: 'embed_content',
+              triggerSource,
+              isFallback,
+              isByok,
+              requestStatus: 'completed',
+              usage,
+              durationMs,
+            })
+            if (telemetry?._totals) {
+              telemetry._totals.costUsd += outcome.estimatedCostUsd ?? 0
+            }
+          })
+        } else {
+          const outcome = await recordAiAttempt({
+            requestId,
+            attemptNumber,
+            userId: telemetry?.userId,
+            documentId: telemetry?.documentId,
+            billingTier: telemetry?.billingTier,
+            provider: 'gemini',
+            requestedModel,
+            actualModel: modelName,
+            feature,
+            operationType: 'embed_content',
+            triggerSource,
+            isFallback,
+            isByok,
+            requestStatus: 'completed',
+            usage,
+            durationMs,
+          })
+          if (telemetry?._totals) {
+            telemetry._totals.tokens += outcome.totalTokens
+            telemetry._totals.costUsd += outcome.estimatedCostUsd ?? 0
+          }
         }
 
         return validated
@@ -372,27 +534,68 @@ async function callEmbedWithRetry(
         const durationMs = Date.now() - startedAt
         const classified = classifyProviderError(err)
 
-        await recordAiAttempt({
-          requestId,
-          attemptNumber,
-          userId: telemetry?.userId,
-          documentId: telemetry?.documentId,
-          billingTier: telemetry?.billingTier,
-          provider: 'gemini',
-          requestedModel,
-          actualModel: modelName,
-          feature,
-          operationType: 'embed_content',
-          triggerSource,
-          isFallback,
-          isByok,
-          requestStatus: 'failed',
-          usage: null,
-          durationMs,
-          httpStatus: classified.httpStatus,
-          errorCode: classified.errorCode,
-          errorSummary: classified.errorSummary,
-        })
+        if (deferTelemetry) {
+          dispatchTelemetryTask(telemetry, async () => {
+            await startAiAttempt({
+              requestId,
+              attemptNumber,
+              userId: telemetry?.userId,
+              documentId: telemetry?.documentId,
+              billingTier: telemetry?.billingTier,
+              provider: 'gemini',
+              requestedModel,
+              actualModel: modelName,
+              feature,
+              operationType: 'embed_content',
+              triggerSource,
+              isFallback,
+              isByok,
+            })
+            await recordAiAttempt({
+              requestId,
+              attemptNumber,
+              userId: telemetry?.userId,
+              documentId: telemetry?.documentId,
+              billingTier: telemetry?.billingTier,
+              provider: 'gemini',
+              requestedModel,
+              actualModel: modelName,
+              feature,
+              operationType: 'embed_content',
+              triggerSource,
+              isFallback,
+              isByok,
+              requestStatus: 'failed',
+              usage: null,
+              durationMs,
+              httpStatus: classified.httpStatus,
+              errorCode: classified.errorCode,
+              errorSummary: classified.errorSummary,
+            })
+          })
+        } else {
+          await recordAiAttempt({
+            requestId,
+            attemptNumber,
+            userId: telemetry?.userId,
+            documentId: telemetry?.documentId,
+            billingTier: telemetry?.billingTier,
+            provider: 'gemini',
+            requestedModel,
+            actualModel: modelName,
+            feature,
+            operationType: 'embed_content',
+            triggerSource,
+            isFallback,
+            isByok,
+            requestStatus: 'failed',
+            usage: null,
+            durationMs,
+            httpStatus: classified.httpStatus,
+            errorCode: classified.errorCode,
+            errorSummary: classified.errorSummary,
+          })
+        }
 
         if (isQuotaExhaustedError(err)) {
           console.warn(`[Embedding] Model ${modelName} daily quota exhausted. Bypassing semantic search to prevent vector space pollution and allowing instant lexical failover.`)
@@ -422,7 +625,8 @@ async function callEmbedWithRetry(
 async function callNvidiaEmbedBatchWithRetry(
   formattedTexts: string[],
   inputType: 'passage' | 'query',
-  telemetry?: TelemetryContext
+  telemetry?: TelemetryContext,
+  options?: { timeoutMs?: number; maxAttempts?: number }
 ): Promise<number[][]> {
   if (formattedTexts.length === 0) return []
 
@@ -435,28 +639,33 @@ async function callNvidiaEmbedBatchWithRetry(
   const feature = telemetry?.feature || (inputType === 'query' ? 'semantic_search_embedding' : 'semantic_indexing_embedding')
   const triggerSource = telemetry?.triggerSource || feature
   const requestId = createTelemetryRequestId(telemetry?.requestId)
+  const deferTelemetry = Boolean(telemetry?._deferTelemetry)
+  const maxAttempts = Math.max(1, options?.maxAttempts ?? 3)
+  const timeoutMs = Math.max(500, options?.timeoutMs ?? 15_000)
   let lastError: unknown = null
 
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const attemptNumber = (telemetry?.attemptOffset ?? 0) + attempt + 1
     const startedAt = Date.now()
     let recorded = false
 
-    await startAiAttempt({
-      requestId,
-      attemptNumber,
-      userId: telemetry?.userId,
-      documentId: telemetry?.documentId,
-      billingTier: telemetry?.billingTier,
-      provider: 'nvidia',
-      requestedModel: NVIDIA_EMBEDDING_MODEL,
-      actualModel: NVIDIA_EMBEDDING_MODEL,
-      feature,
-      operationType: 'embed_batch',
-      triggerSource,
-      isFallback: false,
-      isByok: Boolean(telemetry?.isByok),
-    })
+    if (!deferTelemetry) {
+      await startAiAttempt({
+        requestId,
+        attemptNumber,
+        userId: telemetry?.userId,
+        documentId: telemetry?.documentId,
+        billingTier: telemetry?.billingTier,
+        provider: 'nvidia',
+        requestedModel: NVIDIA_EMBEDDING_MODEL,
+        actualModel: NVIDIA_EMBEDDING_MODEL,
+        feature,
+        operationType: 'embed_batch',
+        triggerSource,
+        isFallback: false,
+        isByok: Boolean(telemetry?.isByok),
+      })
+    }
 
     try {
       const response = await fetch(`${NVIDIA_NIM_BASE_URL}/embeddings`, {
@@ -474,7 +683,7 @@ async function callNvidiaEmbedBatchWithRetry(
           truncate: 'END',
           dimensions: EMBEDDING_DIMENSION,
         }),
-        signal: AbortSignal.timeout(30_000),
+        signal: AbortSignal.timeout(timeoutMs),
       })
 
       const durationMs = Date.now() - startedAt
@@ -484,27 +693,51 @@ async function callNvidiaEmbedBatchWithRetry(
         const status = response.status
         const classified = classifyProviderError({ status, message: errText })
         recorded = true
-        await recordAiAttempt({
-          requestId,
-          attemptNumber,
-          userId: telemetry?.userId,
-          documentId: telemetry?.documentId,
-          billingTier: telemetry?.billingTier,
-          provider: 'nvidia',
-          requestedModel: NVIDIA_EMBEDDING_MODEL,
-          actualModel: NVIDIA_EMBEDDING_MODEL,
-          feature,
-          operationType: 'embed_batch',
-          triggerSource,
-          isFallback: false,
-          isByok: Boolean(telemetry?.isByok),
-          requestStatus: 'failed',
-          usage: null,
-          durationMs,
-          httpStatus: status,
-          errorCode: classified.errorCode,
-          errorSummary: classified.errorSummary,
-        })
+        const recordFailure = async () => {
+          if (deferTelemetry) {
+            await startAiAttempt({
+              requestId,
+              attemptNumber,
+              userId: telemetry?.userId,
+              documentId: telemetry?.documentId,
+              billingTier: telemetry?.billingTier,
+              provider: 'nvidia',
+              requestedModel: NVIDIA_EMBEDDING_MODEL,
+              actualModel: NVIDIA_EMBEDDING_MODEL,
+              feature,
+              operationType: 'embed_batch',
+              triggerSource,
+              isFallback: false,
+              isByok: Boolean(telemetry?.isByok),
+            })
+          }
+          await recordAiAttempt({
+            requestId,
+            attemptNumber,
+            userId: telemetry?.userId,
+            documentId: telemetry?.documentId,
+            billingTier: telemetry?.billingTier,
+            provider: 'nvidia',
+            requestedModel: NVIDIA_EMBEDDING_MODEL,
+            actualModel: NVIDIA_EMBEDDING_MODEL,
+            feature,
+            operationType: 'embed_batch',
+            triggerSource,
+            isFallback: false,
+            isByok: Boolean(telemetry?.isByok),
+            requestStatus: 'failed',
+            usage: null,
+            durationMs,
+            httpStatus: status,
+            errorCode: classified.errorCode,
+            errorSummary: classified.errorSummary,
+          })
+        }
+        if (deferTelemetry) {
+          dispatchTelemetryTask(telemetry, recordFailure)
+        } else {
+          await recordFailure()
+        }
 
         if (status === 401 || status === 403 || status === 400 || status === 404 || status === 410 || status === 422) {
           const err = new Error(`NVIDIA embedding error (${status}): ${errText.slice(0, 200)}`)
@@ -516,7 +749,7 @@ async function callNvidiaEmbedBatchWithRetry(
         const retryAfterRaw = response.headers.get('retry-after')
         const retryAfterSec = retryAfterRaw ? parseFloat(retryAfterRaw) : NaN
         lastError = new Error(`NVIDIA embedding HTTP ${status}: ${errText.slice(0, 200)}`)
-        if (attempt < 2) {
+        if (attempt < maxAttempts - 1) {
           const delayMs =
             !Number.isNaN(retryAfterSec) && retryAfterSec > 0
               ? Math.min(Math.ceil(retryAfterSec * 1000), 15_000)
@@ -548,36 +781,53 @@ async function callNvidiaEmbedBatchWithRetry(
       })
 
       recorded = true
-      const outcome = await recordAiAttempt({
-        requestId,
-        attemptNumber,
-        userId: telemetry?.userId,
-        documentId: telemetry?.documentId,
-        billingTier: telemetry?.billingTier,
-        provider: 'nvidia',
-        requestedModel: NVIDIA_EMBEDDING_MODEL,
-        actualModel: NVIDIA_EMBEDDING_MODEL,
-        feature,
-        operationType: 'embed_batch',
-        triggerSource,
-        isFallback: false,
-        isByok: Boolean(telemetry?.isByok),
-        requestStatus: 'completed',
-        usage,
-        durationMs,
-      })
-      if (telemetry?._totals) {
-        telemetry._totals.tokens += outcome.totalTokens
-        telemetry._totals.costUsd += outcome.estimatedCostUsd ?? 0
-      }
-
-      return vectors
-    } catch (err: unknown) {
-      lastError = err
-      const durationMs = Date.now() - startedAt
-      if (!recorded) {
-        const classified = classifyProviderError(err)
-        await recordAiAttempt({
+      if (deferTelemetry) {
+        if (telemetry?._totals) {
+          telemetry._totals.tokens += Math.max(
+            0,
+            usage.totalTokens ?? usage.embeddingTokens ?? usage.inputTokens ?? 0
+          )
+        }
+        dispatchTelemetryTask(telemetry, async () => {
+          await startAiAttempt({
+            requestId,
+            attemptNumber,
+            userId: telemetry?.userId,
+            documentId: telemetry?.documentId,
+            billingTier: telemetry?.billingTier,
+            provider: 'nvidia',
+            requestedModel: NVIDIA_EMBEDDING_MODEL,
+            actualModel: NVIDIA_EMBEDDING_MODEL,
+            feature,
+            operationType: 'embed_batch',
+            triggerSource,
+            isFallback: false,
+            isByok: Boolean(telemetry?.isByok),
+          })
+          const outcome = await recordAiAttempt({
+            requestId,
+            attemptNumber,
+            userId: telemetry?.userId,
+            documentId: telemetry?.documentId,
+            billingTier: telemetry?.billingTier,
+            provider: 'nvidia',
+            requestedModel: NVIDIA_EMBEDDING_MODEL,
+            actualModel: NVIDIA_EMBEDDING_MODEL,
+            feature,
+            operationType: 'embed_batch',
+            triggerSource,
+            isFallback: false,
+            isByok: Boolean(telemetry?.isByok),
+            requestStatus: 'completed',
+            usage,
+            durationMs,
+          })
+          if (telemetry?._totals) {
+            telemetry._totals.costUsd += outcome.estimatedCostUsd ?? 0
+          }
+        })
+      } else {
+        const outcome = await recordAiAttempt({
           requestId,
           attemptNumber,
           userId: telemetry?.userId,
@@ -591,30 +841,74 @@ async function callNvidiaEmbedBatchWithRetry(
           triggerSource,
           isFallback: false,
           isByok: Boolean(telemetry?.isByok),
-          requestStatus: 'failed',
-          usage: null,
+          requestStatus: 'completed',
+          usage,
           durationMs,
-          httpStatus: classified.httpStatus,
-          errorCode: classified.errorCode,
-          errorSummary: classified.errorSummary,
         })
+        if (telemetry?._totals) {
+          telemetry._totals.tokens += outcome.totalTokens
+          telemetry._totals.costUsd += outcome.estimatedCostUsd ?? 0
+        }
       }
 
-      const msg = err instanceof Error ? err.message : String(err)
-      if (
-        msg.includes('(401)') ||
-        msg.includes('(403)') ||
-        msg.includes('(400)') ||
-        msg.includes('(404)') ||
-        msg.includes('(410)') ||
-        msg.includes('(422)')
-      ) {
-        if (isNvidiaEmbeddingUnavailableError(err)) {
-          markNvidiaEmbeddingsDegraded()
+      return vectors
+    } catch (err: unknown) {
+      lastError = err
+      const durationMs = Date.now() - startedAt
+      if (!recorded) {
+        const classified = classifyProviderError(err)
+        const recordCaught = async () => {
+          if (deferTelemetry) {
+            await startAiAttempt({
+              requestId,
+              attemptNumber,
+              userId: telemetry?.userId,
+              documentId: telemetry?.documentId,
+              billingTier: telemetry?.billingTier,
+              provider: 'nvidia',
+              requestedModel: NVIDIA_EMBEDDING_MODEL,
+              actualModel: NVIDIA_EMBEDDING_MODEL,
+              feature,
+              operationType: 'embed_batch',
+              triggerSource,
+              isFallback: false,
+              isByok: Boolean(telemetry?.isByok),
+            })
+          }
+          await recordAiAttempt({
+            requestId,
+            attemptNumber,
+            userId: telemetry?.userId,
+            documentId: telemetry?.documentId,
+            billingTier: telemetry?.billingTier,
+            provider: 'nvidia',
+            requestedModel: NVIDIA_EMBEDDING_MODEL,
+            actualModel: NVIDIA_EMBEDDING_MODEL,
+            feature,
+            operationType: 'embed_batch',
+            triggerSource,
+            isFallback: false,
+            isByok: Boolean(telemetry?.isByok),
+            requestStatus: 'failed',
+            usage: null,
+            durationMs,
+            httpStatus: classified.httpStatus,
+            errorCode: classified.errorCode,
+            errorSummary: classified.errorSummary,
+          })
         }
+        if (deferTelemetry) {
+          dispatchTelemetryTask(telemetry, recordCaught)
+        } else {
+          await recordCaught()
+        }
+      }
+
+      if (isNvidiaEmbeddingUnavailableError(err)) {
+        markNvidiaEmbeddingsDegraded()
         throw err
       }
-      if (attempt < 2) {
+      if (attempt < maxAttempts - 1) {
         await new Promise((r) => setTimeout(r, 400 * Math.pow(2, attempt) + Math.random() * 200))
         continue
       }
@@ -647,7 +941,11 @@ export async function embedDocumentChunk(
         hasGeminiEmbeddingFallback(apiKeyOverride)
       ) {
         if (isNvidiaEmbeddingUnavailableError(err)) markNvidiaEmbeddingsDegraded()
-        return await callEmbedWithRetry(formattedInput, apiKeyOverride, telemetry)
+        return await callEmbedWithRetry(formattedInput, apiKeyOverride, {
+          ...telemetry,
+          isCrossProviderFallback: true,
+          attemptOffset: (telemetry?.attemptOffset ?? 0) + 1,
+        })
       }
       throw err
     }
@@ -665,7 +963,9 @@ export async function embedSearchQuery(
     throw new Error('Search query text cannot be empty')
   }
 
-  const resolved = resolveEffectiveEmbeddingProvider(apiKeyOverride)
+  let resolved = resolveEffectiveEmbeddingProvider(apiKeyOverride)
+
+  // Check both active provider cache key and Gemini fallback cache key
   let cacheKey: string | null = null
   try {
     cacheKey = generateQueryCacheKey(cleanQuery, resolved.modelName)
@@ -673,10 +973,33 @@ export async function embedSearchQuery(
     if (cached) {
       return cached
     }
+    if (resolved.provider === 'nvidia' && hasGeminiEmbeddingFallback(apiKeyOverride)) {
+      const geminiCached = getCachedQueryEmbedding(generateQueryCacheKey(cleanQuery, EMBEDDING_MODEL))
+      if (geminiCached) {
+        return geminiCached
+      }
+    }
   } catch {}
+
+  if (resolved.provider === 'nvidia' && hasGeminiEmbeddingFallback(apiKeyOverride)) {
+    await syncNvidiaHealthFromTelemetryOnce()
+    resolved = resolveEffectiveEmbeddingProvider(apiKeyOverride)
+    try {
+      cacheKey = generateQueryCacheKey(cleanQuery, resolved.modelName)
+      const cached = getCachedQueryEmbedding(cacheKey)
+      if (cached) {
+        return cached
+      }
+    } catch {}
+  }
+
   if (cacheKey && inFlightQueryRequests.has(cacheKey)) {
     return await inFlightQueryRequests.get(cacheKey)!
   }
+
+  const effectiveTelemetry: TelemetryContext | undefined = telemetry
+    ? { ...telemetry, _deferTelemetry: telemetry._deferTelemetry ?? true }
+    : { _deferTelemetry: true }
 
   const formattedQuery =
     resolved.provider === 'nvidia' ? cleanQuery : `task: search result | query: ${cleanQuery}`
@@ -686,7 +1009,14 @@ export async function embedSearchQuery(
       let vector: number[]
       if (resolved.provider === 'nvidia') {
         try {
-          vector = (await callNvidiaEmbedBatchWithRetry([formattedQuery], 'query', telemetry))[0]
+          vector = (
+            await callNvidiaEmbedBatchWithRetry(
+              [formattedQuery],
+              'query',
+              effectiveTelemetry,
+              { timeoutMs: 2500, maxAttempts: 1 }
+            )
+          )[0]
         } catch (nvErr) {
           if (
             (isNvidiaEmbeddingUnavailableError(nvErr) || isNvidiaContentFilterError(nvErr)) &&
@@ -696,7 +1026,11 @@ export async function embedSearchQuery(
             vector = await callEmbedWithRetry(
               `task: search result | query: ${cleanQuery}`,
               apiKeyOverride,
-              telemetry
+              {
+                ...effectiveTelemetry,
+                isCrossProviderFallback: true,
+                attemptOffset: (effectiveTelemetry?.attemptOffset ?? 0) + 1,
+              }
             )
             setCachedQueryEmbedding(generateQueryCacheKey(cleanQuery, EMBEDDING_MODEL), vector)
             return vector
@@ -704,7 +1038,7 @@ export async function embedSearchQuery(
           throw nvErr
         }
       } else {
-        vector = await callEmbedWithRetry(formattedQuery, apiKeyOverride, telemetry)
+        vector = await callEmbedWithRetry(formattedQuery, apiKeyOverride, effectiveTelemetry)
       }
       if (cacheKey) {
         setCachedQueryEmbedding(cacheKey, vector)
@@ -735,7 +1069,6 @@ async function callEmbedBatchWithRetry(
     return [single]
   }
 
-  const client = getGeminiClient(apiKeyOverride)
   const requestedModel = FALLBACK_EMBEDDING_MODELS[0] || EMBEDDING_MODEL
   const feature = telemetry?.feature || 'semantic_indexing_embedding'
   const triggerSource = telemetry?.triggerSource || feature
@@ -749,7 +1082,7 @@ async function callEmbedBatchWithRetry(
     for (let attempt = 0; attempt < 2; attempt++) {
       attemptCount += 1
       const attemptNumber = (telemetry?.attemptOffset ?? 0) + attemptCount
-      const isFallback = modelIdx > 0
+      const isFallback = modelIdx > 0 || Boolean(telemetry?.isCrossProviderFallback)
       const startedAt = Date.now()
 
       await startAiAttempt({
@@ -769,13 +1102,43 @@ async function callEmbedBatchWithRetry(
       })
 
       try {
-        const response = await client.models.embedContent({
-          model: modelName,
-          contents: formattedTexts,
-          config: {
-            outputDimensionality: EMBEDDING_DIMENSION,
-          },
-        })
+        const apiKey = (apiKeyOverride?.trim() || process.env.GEMINI_API_KEY?.trim() || '')
+        if (!apiKey) {
+          throw new Error('GEMINI_API_KEY is not configured on the server')
+        }
+
+        const batchRes = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(modelName)}:batchEmbedContents`,
+          {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': apiKey,
+            },
+            body: JSON.stringify({
+              requests: formattedTexts.map((text) => ({
+                model: `models/${modelName}`,
+                content: { parts: [{ text }] },
+                outputDimensionality: EMBEDDING_DIMENSION,
+              })),
+            }),
+            signal: AbortSignal.timeout(25_000),
+          }
+        )
+
+        if (!batchRes.ok) {
+          const errText = await batchRes.text().catch(() => '')
+          const httpErr = new Error(
+            `batchEmbedContents (${modelName}) HTTP ${batchRes.status}: ${errText.slice(0, 300)}`
+          ) as Error & { status?: number }
+          httpErr.status = batchRes.status
+          throw httpErr
+        }
+
+        const response = (await batchRes.json()) as {
+          embeddings?: Array<{ values?: number[] }>
+          usageMetadata?: Record<string, unknown>
+        }
 
         const durationMs = Date.now() - startedAt
         const usage = extractGeminiUsageMetadata(response, { operationType: 'embedding' })

@@ -1,4 +1,4 @@
-import React from 'react'
+import React, { Suspense } from 'react'
 import type { Metadata } from 'next'
 import { createClient, getAuthenticatedUser } from '@/lib/supabase/server'
 import { verifyVaultAccess } from '@/lib/auth/vault-mfa'
@@ -59,14 +59,14 @@ export default async function DocumentsPage() {
         </div>
       </div>
 
-      <div className="space-y-3.5 w-full">
+      <div className="space-y-2.5 w-full">
         <div className="flex items-center gap-2.5">
           <div className="h-2 w-2 rounded-full bg-[#C5A878]" />
-          <h2 className="text-base sm:text-lg font-bold text-[#292720] tracking-tight">
+          <h2 className="text-sm sm:text-base font-bold text-[#292720] tracking-tight">
             Upload New Document
           </h2>
         </div>
-        <UploadZone />
+        <UploadZone compact />
       </div>
 
       <div className="space-y-4 w-full">
@@ -76,7 +76,9 @@ export default async function DocumentsPage() {
             Document Vault
           </h2>
         </div>
-        <DocumentList />
+        <Suspense fallback={<div className="h-44 rounded-2xl bg-[#FFFCF5] border border-[#E5DED1] animate-pulse" />}>
+          <DocumentList />
+        </Suspense>
       </div>
     </div>
   )

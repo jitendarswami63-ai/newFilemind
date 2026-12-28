@@ -5,6 +5,8 @@ import { Crown, Sparkles, CheckCircle2, ShieldCheck, Zap } from 'lucide-react'
 
 interface ProBadgeProps {
   variant?: 'gold-pill' | 'dark-chip' | 'minimal' | 'banner' | 'elite-pill'
+  tier?: 'pro' | 'elite'
+  storageSummary?: string
   size?: 'xs' | 'sm' | 'md' | 'lg'
   showIcon?: boolean
   label?: string
@@ -14,6 +16,8 @@ interface ProBadgeProps {
 
 export function ProBadge({
   variant = 'gold-pill',
+  tier = 'pro',
+  storageSummary,
   size = 'sm',
   showIcon = true,
   label = 'PRO',
@@ -30,7 +34,7 @@ export function ProBadge({
   if (variant === 'elite-pill') {
     return (
       <span
-        title={tooltip || 'Elite Intelligence Member — Maximum 10 GB Storage & Priority AI Engine'}
+        title={tooltip || `Elite Intelligence Member — ${storageSummary || 'Priority AI Engine & Biometric Vault'}`}
         className={`inline-flex items-center rounded-full font-black tracking-widest uppercase bg-[#18191D] border border-[#D4AF37] shadow-[0_0_12px_rgba(212,175,55,0.45)] select-none transition-transform hover:scale-105 cursor-default ${sizeClasses} ${className}`}
       >
         {showIcon && (
@@ -76,6 +80,15 @@ export function ProBadge({
   }
 
   if (variant === 'banner') {
+    const isEliteTier = tier === 'elite'
+    const memberTitle = isEliteTier ? 'Elite Intelligence Member' : 'Pro Intelligence Member'
+    const tierBadge = isEliteTier ? 'Verified Elite Tier' : 'Verified Pro Tier'
+    const subtitleParts = [
+      isEliteTier ? 'Priority AI queue' : 'AI document intelligence',
+      storageSummary ? `${storageSummary} vault` : null,
+      'WebAuthn Biometric Vault',
+    ].filter(Boolean)
+
     return (
       <div
         className={`relative overflow-hidden rounded-2xl p-4 sm:p-5 bg-gradient-to-br from-[#2D281E] via-[#1B1D21] to-[#252015] border border-[#D4AF37]/40 shadow-lg text-[#F5F1E9] ${className}`}
@@ -89,9 +102,9 @@ export function ProBadge({
               </div>
             </div>
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 <span className="text-sm sm:text-base font-extrabold tracking-tight text-[#F5F1E9]">
-                  Pro Intelligence Member
+                  {memberTitle}
                 </span>
                 <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-gradient-to-r from-[#D4AF37] to-[#AA771C] text-[#1C180A] text-[10px] font-black uppercase tracking-wider shadow-xs">
                   <Sparkles className="h-2.5 w-2.5 fill-[#1C180A]" />
@@ -99,14 +112,14 @@ export function ProBadge({
                 </span>
               </div>
               <p className="text-xs text-[#C5A878] mt-0.5">
-                Unlimited AI analysis • Gemini 3.8 + NVIDIA NIM Fast Lane • WebAuthn Vault
+                {subtitleParts.join(' • ')}
               </p>
             </div>
           </div>
           <div className="flex items-center gap-2 self-start sm:self-auto">
             <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#2A261D] border border-[#C5A878]/30 text-xs font-semibold text-[#F5E6C8]">
               <ShieldCheck className="h-3.5 w-3.5 text-[#E6C875]" />
-              <span>Verified Pro Tier</span>
+              <span>{tierBadge}</span>
             </span>
           </div>
         </div>

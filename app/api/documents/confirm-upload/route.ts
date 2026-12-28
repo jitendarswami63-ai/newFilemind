@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server'
 import { after } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
+import { getUserByokKey } from '@/lib/security/byok-store'
 import { PDF_MAGIC_BYTES } from '@/lib/constants'
 import { processDocument } from '@/lib/ai/processor'
 import { processUniversalFile } from '@/lib/files/processing-engine'
@@ -14,6 +15,7 @@ import { formatBytes } from '@/lib/subscription/plans'
 import { PDFDocument } from 'pdf-lib'
 import { createClient as createSupabaseAdminClient } from '@supabase/supabase-js'
 import { storageService } from '@/lib/storage/storage-service'
+import { invalidateUserSearchCache } from '@/lib/search/search-cache'
 
 export const maxDuration = 60
 export const dynamic = 'force-dynamic'
@@ -70,14 +72,35 @@ export async function POST(request: Request) {
     return NextResponse.json({ success: true, documentId: existingDoc.id, alreadyConfirmed: true })
   }
 
+  // Enforce Cloudflare R2 for ALL new document uploads — reject missing R2 config or non-R2 uploads.
+  if (!storageService.isR2Enabled()) {
+    return NextResponse.json(
+      {
+        error: 'Cloudflare R2 storage is not configured. Cannot confirm new document upload.',
+        code: 'R2_STORAGE_UNAVAILABLE',
+      },
+      { status: 503 }
+    )
+  }
+
   const headResult = await storageService.headObject(storagePath)
 
   if (!headResult) {
-    return NextResponse.json({ error: 'Upload not found in storage. Please try again.' }, { status: 400 })
+    return NextResponse.json({ error: 'Upload not found in Cloudflare R2 storage. Please try again.' }, { status: 400 })
+  }
+
+  if (headResult.provider !== 'r2') {
+    return NextResponse.json(
+      {
+        error: 'New document uploads must be stored in Cloudflare R2.',
+        code: 'R2_STORAGE_REQUIRED',
+      },
+      { status: 400 }
+    )
   }
 
   const actualSize = headResult.size
-  const storageProvider = headResult.provider
+  const storageProvider = 'r2' as const
 
   const entitlements = await getServerUserEntitlements(user.id, user.user_metadata)
 
@@ -354,15 +377,15 @@ export async function POST(request: Request) {
         }
       } catch (freeErr) {
         console.warn('[ConfirmUpload] Error setting completed status for free user doc:', freeErr)
+      } finally {
+        invalidateUserSearchCache(user.id)
       }
     })
+    invalidateUserSearchCache(user.id)
     return NextResponse.json({ success: true, documentId, plan: 'free' })
   }
 
-  const byokApiKey =
-    typeof user.app_metadata?.byok_gemini_key === 'string' && user.app_metadata.byok_gemini_key.trim()
-      ? user.app_metadata.byok_gemini_key.trim()
-      : undefined
+  const byokApiKey = await getUserByokKey(user.id)
   const isStrictFreeByok = !entitlements.isPaidPlan && Boolean(byokApiKey)
 
   await broadcastJobStatusChange({
@@ -406,5 +429,6 @@ export async function POST(request: Request) {
     })
   }
 
+  invalidateUserSearchCache(user.id)
   return NextResponse.json({ success: true, documentId, plan: entitlements.tier })
 }

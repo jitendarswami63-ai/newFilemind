@@ -37,9 +37,16 @@ import { UsersConsumptionPanel } from './UsersConsumptionPanel'
 import { FinanceAndLimitsPanel } from './FinanceAndLimitsPanel'
 import { HealthFeedAlertsPanel } from './HealthFeedAlertsPanel'
 import { UserDetailDrawer } from './UserDetailDrawer'
+import { TokenBudgetCenter } from './TokenBudgetCenter'
+import { ProviderCommandPanel } from './ProviderCommandPanel'
+import { CommandCenterInsightsPanel } from './CommandCenterInsightsPanel'
+import { OperationsExplorerPanel } from './OperationsExplorerPanel'
+import { ModelAllocationPanel } from './ModelAllocationPanel'
+import type { AiCommandCenterSnapshot } from '@/lib/admin/ai-command-center-data'
 
 interface AiUsageDashboardProps {
   initialSnapshot: AiUsageSnapshot
+  initialCommandCenter: AiCommandCenterSnapshot
   initialUsers: {
     users: AiUsageUserConsumptionRow[]
     total: number
@@ -48,13 +55,23 @@ interface AiUsageDashboardProps {
   }
 }
 
-type DashboardTab = 'overview' | 'users_limits' | 'leaderboards_finance' | 'health_alerts'
+type DashboardTab =
+  | 'overview'
+  | 'model_allocations'
+  | 'providers'
+  | 'insights'
+  | 'users_limits'
+  | 'leaderboards_finance'
+  | 'health_alerts'
 
 export function AiUsageDashboard({
   initialSnapshot,
+  initialCommandCenter,
   initialUsers,
 }: AiUsageDashboardProps) {
   const [snapshot, setSnapshot] = useState<AiUsageSnapshot>(initialSnapshot)
+  const [commandCenter, setCommandCenter] = useState<AiCommandCenterSnapshot>(initialCommandCenter)
+  const [refreshTick, setRefreshTick] = useState(0)
   const [liveFeed, setLiveFeed] = useState<SafeActivityFeedItem[]>(initialSnapshot.activityFeed)
 
   const [usersData, setUsersData] = useState(initialUsers)
@@ -172,10 +189,28 @@ export function AiUsageDashboard({
     }
   }, [])
 
+  const refreshCommandCenter = useCallback(async () => {
+    const f = filtersRef.current
+    try {
+      const qs = new URLSearchParams({ range: f.range })
+      if (f.range === 'custom' && f.customFrom && f.customTo) {
+        qs.set('from', f.customFrom)
+        qs.set('to', f.customTo)
+      }
+      const res = await fetch(`/api/admin/ai-usage/command-center?${qs.toString()}`)
+      if (res.ok) {
+        const nextCc = (await res.json()) as AiCommandCenterSnapshot
+        setCommandCenter(nextCc)
+      }
+    } catch {}
+  }, [])
+
   const handleFullRefresh = useCallback(() => {
     void refreshSnapshot()
     void refreshUsers()
-  }, [refreshSnapshot, refreshUsers])
+    void refreshCommandCenter()
+    setRefreshTick((t) => t + 1)
+  }, [refreshSnapshot, refreshUsers, refreshCommandCenter])
 
   const handleRealtimePulse = useCallback((pulse: LiveBroadcastPulse) => {
     const p = pulse.payload
@@ -304,9 +339,10 @@ export function AiUsageDashboard({
     const t = setTimeout(() => {
       void refreshSnapshot(false)
       void refreshUsers(false)
+      void refreshCommandCenter()
     }, 0)
     return () => clearTimeout(t)
-  }, [range, customFrom, customTo, planFilter, featureFilter, providerFilter, refreshSnapshot, refreshUsers])
+  }, [range, customFrom, customTo, planFilter, featureFilter, providerFilter, refreshSnapshot, refreshUsers, refreshCommandCenter])
 
   // Debounce user search / sort / page changes
   const isFirstUsersRender = useRef(true)
@@ -441,10 +477,13 @@ export function AiUsageDashboard({
         <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3 pt-1">
           <div className="flex flex-wrap items-center gap-1.5">
             {[
-              { id: 'overview', label: 'Live Overview & Analytics', icon: BarChart3 },
-              { id: 'users_limits', label: 'Users & Per-User Limits', icon: Users },
+              { id: 'overview', label: 'Executive Overview', icon: BarChart3 },
+              { id: 'model_allocations', label: 'Model Allocations & Agents', icon: Database },
+              { id: 'providers', label: 'Provider Intelligence', icon: Cpu },
+              { id: 'insights', label: 'Cost, Docs & Latency', icon: Activity },
+              { id: 'users_limits', label: 'Users & Limits', icon: Users },
               { id: 'leaderboards_finance', label: 'Leaderboards & Pricing', icon: Coins },
-              { id: 'health_alerts', label: `Health, Feed & Alerts${openAlertCount > 0 ? ` (${openAlertCount})` : ''}`, icon: ShieldAlert },
+              { id: 'health_alerts', label: `Operations & Alerts${openAlertCount > 0 ? ` (${openAlertCount})` : ''}`, icon: ShieldAlert },
             ].map((t) => {
               const Icon = t.icon
               const active = activeTab === t.id
@@ -473,10 +512,12 @@ export function AiUsageDashboard({
               className="rounded-xl border border-[#E5DED1] bg-[#FAF6EE] px-2.5 py-1.5 font-semibold text-[#292720]"
             >
               <option value="1h">Last 1 Hour</option>
+              <option value="today">Today</option>
               <option value="24h">Last 24 Hours</option>
               <option value="7d">Last 7 Days</option>
               <option value="30d">Last 30 Days</option>
               <option value="this_month">This Month</option>
+              <option value="all_time">All Time</option>
               <option value="custom">Custom Range</option>
             </select>
 
@@ -539,6 +580,12 @@ export function AiUsageDashboard({
           </div>
         </div>
       </div>
+
+      {/* Prominent Live Token Budget & Consumption Center */}
+      <TokenBudgetCenter
+        data={commandCenter.tokenBudgets}
+        onUpdated={handleFullRefresh}
+      />
 
       {/* Section A: Live Overview KPI Grid */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6 gap-3">
@@ -676,12 +723,46 @@ export function AiUsageDashboard({
         />
       )}
 
-      {activeTab === 'health_alerts' && (
-        <HealthFeedAlertsPanel
-          snapshot={snapshot}
-          liveEvents={liveFeed}
+      {activeTab === 'model_allocations' && (
+        <ModelAllocationPanel
+          range={range}
+          providerFilter={providerFilter}
+          featureFilter={featureFilter}
+          showInr={showInr}
+          refreshToken={refreshTick}
           onUpdated={handleFullRefresh}
         />
+      )}
+
+      {activeTab === 'providers' && (
+        <ProviderCommandPanel
+          providers={commandCenter.providers}
+          fallbackChains={commandCenter.fallbackChains}
+          totalFallbackChains={commandCenter.totalFallbackChains}
+        />
+      )}
+
+      {activeTab === 'insights' && (
+        <CommandCenterInsightsPanel
+          snapshot={commandCenter}
+          showInr={showInr}
+        />
+      )}
+
+      {activeTab === 'health_alerts' && (
+        <div className="space-y-6">
+          <OperationsExplorerPanel
+            range={range}
+            providerFilter={providerFilter}
+            featureFilter={featureFilter}
+            refreshToken={refreshTick}
+          />
+          <HealthFeedAlertsPanel
+            snapshot={snapshot}
+            liveEvents={liveFeed}
+            onUpdated={handleFullRefresh}
+          />
+        </div>
       )}
 
       <UserDetailDrawer

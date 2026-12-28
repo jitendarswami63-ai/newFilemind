@@ -18,11 +18,14 @@ import {
   analyzeImageWithGemini,
   DocumentMetadataResult,
 } from '@/lib/ai/metadata-synthesizer'
+import { analyzeAudioWithAI, analyzeVideoWithAI } from '@/lib/ai/media-analyzer'
 import type { BillingTier, TelemetryContext } from '@/lib/ai/providers/types'
 import { broadcastJobStatusChange } from '@/lib/ai/telemetry/recorder'
 import { reconcileUserAiQuota } from '@/lib/ai/telemetry/quota'
 import { getServerUserTier } from '@/lib/subscription/plan-server'
 import { buildParagraphBlocksFromText } from '@/lib/ai/source-location'
+import { invalidateUserSearchCache } from '@/lib/search/search-cache'
+import { getUserByokKey } from '@/lib/security/byok-store'
 
 function createAdminClient() {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL!
@@ -217,6 +220,9 @@ const documentProcessor: FileProcessor = async (documentId, doc, buffer, format)
     .from('documents')
     .update({
       status: 'completed',
+      error_message: null,
+      processing_locked_at: null,
+      processing_token: null,
       page_count: pages.length,
       doc_category: aiResult.doc_category || 'Document',
       tags: aiResult.tags,
@@ -230,16 +236,6 @@ const documentProcessor: FileProcessor = async (documentId, doc, buffer, format)
       },
     })
     .eq('id', documentId)
-
-  // Trigger semantic embedding index
-  try {
-    await indexDocument(documentId, doc.byokApiKey, {
-      triggerSource: 'universal_ingestion',
-      feature: 'semantic_indexing_embedding',
-    })
-  } catch (err) {
-    console.warn(`[ProcessingEngine] Semantic indexing warning for ${doc.filename}:`, err)
-  }
 
   return {
     success: true,
@@ -305,6 +301,9 @@ const presentationProcessor: FileProcessor = async (documentId, doc, buffer, for
     .from('documents')
     .update({
       status: 'completed',
+      error_message: null,
+      processing_locked_at: null,
+      processing_token: null,
       page_count: pages.length,
       doc_category: aiResult.doc_category || 'Presentation Deck',
       tags: aiResult.tags,
@@ -317,15 +316,6 @@ const presentationProcessor: FileProcessor = async (documentId, doc, buffer, for
       },
     })
     .eq('id', documentId)
-
-  try {
-    await indexDocument(documentId, doc.byokApiKey, {
-      triggerSource: 'universal_ingestion',
-      feature: 'semantic_indexing_embedding',
-    })
-  } catch (idxErr) {
-    console.warn(`[ProcessingEngine] Indexing warning for ${doc.filename}:`, idxErr)
-  }
 
   return {
     success: true,
@@ -397,6 +387,9 @@ const spreadsheetProcessor: FileProcessor = async (documentId, doc, buffer, form
     .from('documents')
     .update({
       status: 'completed',
+      error_message: null,
+      processing_locked_at: null,
+      processing_token: null,
       page_count: 1,
       doc_category: aiResult.doc_category || 'Spreadsheet Data',
       tags: aiResult.tags,
@@ -410,15 +403,6 @@ const spreadsheetProcessor: FileProcessor = async (documentId, doc, buffer, form
       },
     })
     .eq('id', documentId)
-
-  try {
-    await indexDocument(documentId, doc.byokApiKey, {
-      triggerSource: 'universal_ingestion',
-      feature: 'semantic_indexing_embedding',
-    })
-  } catch (idxErr) {
-    console.warn(`[ProcessingEngine] Indexing warning for ${doc.filename}:`, idxErr)
-  }
 
   return {
     success: true,
@@ -480,6 +464,9 @@ const codeProcessor: FileProcessor = async (documentId, doc, buffer, format) => 
     .from('documents')
     .update({
       status: 'completed',
+      error_message: null,
+      processing_locked_at: null,
+      processing_token: null,
       page_count: pages.length,
       doc_category: aiResult.doc_category || 'Source Code',
       tags: aiResult.tags,
@@ -493,15 +480,6 @@ const codeProcessor: FileProcessor = async (documentId, doc, buffer, format) => 
       },
     })
     .eq('id', documentId)
-
-  try {
-    await indexDocument(documentId, doc.byokApiKey, {
-      triggerSource: 'universal_ingestion',
-      feature: 'semantic_indexing_embedding',
-    })
-  } catch (idxErr) {
-    console.warn(`[ProcessingEngine] Indexing warning for ${doc.filename}:`, idxErr)
-  }
 
   return {
     success: true,
@@ -559,6 +537,9 @@ const imageProcessor: FileProcessor = async (documentId, doc, buffer, format) =>
     .from('documents')
     .update({
       status: 'completed',
+      error_message: null,
+      processing_locked_at: null,
+      processing_token: null,
       page_count: 1,
       doc_category: aiResult.doc_category || 'Image',
       tags: aiResult.tags,
@@ -573,16 +554,6 @@ const imageProcessor: FileProcessor = async (documentId, doc, buffer, format) =>
     })
     .eq('id', documentId)
 
-  // Trigger semantic embedding so images are searchable via OCR and visual description
-  try {
-    await indexDocument(documentId, doc.byokApiKey, {
-      triggerSource: 'universal_ingestion',
-      feature: 'semantic_indexing_embedding',
-    })
-  } catch (idxErr) {
-    console.warn(`[ProcessingEngine] Indexing warning for ${doc.filename}:`, idxErr)
-  }
-
   return {
     success: true,
     category: aiResult.doc_category || 'Image',
@@ -596,39 +567,66 @@ const mediaProcessor: FileProcessor = async (documentId, doc, buffer, format) =>
   const admin = createAdminClient()
   const isVideo = format.category === 'video'
   const categoryLabel = isVideo ? 'Video' : 'Audio'
+  const gemini = getGeminiClient(doc.byokApiKey)
+  const candidateModels = getCandidateModels()
 
-  const tags = [categoryLabel, format.extension.toUpperCase()]
-  const cleanName = doc.filename.replace(/\.[a-zA-Z0-9]+$/i, '').replace(/[-_]/g, ' ')
+  const aiOutcome = isVideo
+    ? await analyzeVideoWithAI({
+        geminiClient: gemini,
+        buffer,
+        mimeType: format.mimeType,
+        filename: doc.filename,
+        candidateModels,
+        telemetry: buildEngineTelemetry(doc, documentId, 'video_ai_analysis'),
+      })
+    : await analyzeAudioWithAI({
+        buffer,
+        mimeType: format.mimeType,
+        filename: doc.filename,
+        telemetry: buildEngineTelemetry(doc, documentId, 'audio_file_transcription'),
+      })
 
-  const pageText = `${categoryLabel} file: ${doc.filename} (${format.label}). Stored securely in FileMind vault.`
+  const tags = Array.from(
+    new Set([categoryLabel, format.extension.toUpperCase(), ...(aiOutcome.tags || [])])
+  ).slice(0, 15)
+  const pageText =
+    aiOutcome.extracted_text ||
+    `${categoryLabel} file: ${doc.filename} (${format.label}). Stored securely in FileMind vault.`
+
   await replaceDocumentPages(
     admin,
     documentId,
     [{ page_number: 1, extracted_text: pageText }],
-    `media_${categoryLabel.toLowerCase()}`
+    aiOutcome.extraction_method
   )
 
   await admin
     .from('documents')
     .update({
       status: 'completed',
+      error_message: null,
+      processing_locked_at: null,
+      processing_token: null,
       page_count: 1,
-      doc_category: categoryLabel,
+      doc_category: aiOutcome.doc_category || categoryLabel,
       tags,
       extracted_data: {
-        smart_title: cleanName,
-        summary: `${categoryLabel} asset "${doc.filename}" cataloged in media library.`,
+        smart_title: aiOutcome.smart_title,
+        summary: aiOutcome.summary,
+        metadata: aiOutcome.metadata,
+        ...(aiOutcome.transcript ? { transcript: aiOutcome.transcript.slice(0, 20000) } : {}),
+        extractionMethod: aiOutcome.extraction_method,
         fileSizeBytes: buffer.length,
         mimeType: format.mimeType,
         format: format.label,
       },
-      embedding_status: 'completed',
+      embedding_status: aiOutcome.has_real_content ? 'pending' : 'completed',
     })
     .eq('id', documentId)
 
   return {
     success: true,
-    category: categoryLabel,
+    category: aiOutcome.doc_category || categoryLabel,
     tags,
   }
 }
@@ -782,13 +780,7 @@ export async function processUniversalFile(
 
   let effectiveByok = apiKeyOverride?.trim() || undefined
   if (!effectiveByok) {
-    try {
-      const { data: ownerData } = await admin.auth.admin.getUserById(doc.user_id)
-      const ownerByok = ownerData?.user?.app_metadata?.byok_gemini_key
-      if (typeof ownerByok === 'string' && ownerByok.trim()) {
-        effectiveByok = ownerByok.trim()
-      }
-    } catch {}
+    effectiveByok = await getUserByokKey(doc.user_id)
   }
   doc.byokApiKey = effectiveByok
   let ownerTier: BillingTier = 'free'
@@ -814,7 +806,15 @@ export async function processUniversalFile(
     detail: format.label,
   })
 
-  const SERVERLESS_TIMEOUT_MS = process.env.VERCEL === '1' ? 42_000 : 50_000
+  const isVideoFormat = format.category === 'video'
+  const SERVERLESS_TIMEOUT_MS =
+    process.env.VERCEL === '1'
+      ? isVideoFormat
+        ? 48_000
+        : 42_000
+      : isVideoFormat
+        ? 120_000
+        : 50_000
   let timeoutTimer: NodeJS.Timeout | null = null
   const timeoutPromise = new Promise<boolean>((_, reject) => {
     timeoutTimer = setTimeout(
@@ -855,10 +855,66 @@ export async function processUniversalFile(
       return result.success
     }
 
-    return await Promise.race([executeWork(), timeoutPromise])
+    const extractionSuccess = await Promise.race([executeWork(), timeoutPromise])
+    // Always clear extraction timeout BEFORE starting vector indexing so a slow
+    // or degraded embedding provider can NEVER falsely flip a completed document to 'failed'.
+    if (timeoutTimer) {
+      clearTimeout(timeoutTimer)
+      timeoutTimer = null
+    }
+
+    if (extractionSuccess) {
+      invalidateUserSearchCache(doc.user_id)
+      const shouldRunVectorIndex = [
+        'document',
+        'presentation',
+        'spreadsheet',
+        'code',
+        'image',
+        'audio',
+        'video',
+      ].includes(format.category)
+
+      if (shouldRunVectorIndex) {
+        try {
+          await indexDocument(documentId, doc.byokApiKey, {
+            triggerSource: 'universal_ingestion',
+            feature: 'semantic_indexing_embedding',
+          })
+          invalidateUserSearchCache(doc.user_id)
+        } catch (idxErr) {
+          console.warn(`[UniversalProcessing] Post-extraction vector indexing warning for ${doc.filename}:`, idxErr)
+        }
+      }
+    }
+
+    return extractionSuccess
   } catch (procErr: unknown) {
     const errMsg = procErr instanceof Error ? procErr.message : 'Universal document processing failed'
     console.error(`[UniversalProcessing] Error processing ${doc.filename}:`, procErr)
+
+    // Guard against overwriting an already-completed extraction when a race timeout fires late
+    const { data: currentDoc } = await admin
+      .from('documents')
+      .select('status')
+      .eq('id', documentId)
+      .maybeSingle()
+
+    if (currentDoc?.status === 'completed') {
+      console.warn(
+        `[UniversalProcessing] Preserving completed status for ${doc.filename} after late error: ${errMsg}`
+      )
+      await admin
+        .from('documents')
+        .update({
+          error_message: null,
+          processing_locked_at: null,
+          processing_token: null,
+        })
+        .eq('id', documentId)
+      invalidateUserSearchCache(doc.user_id)
+      return true
+    }
 
     await broadcastJobStatusChange({
       documentId,

@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server'
 import { generateAuthenticationOptions } from '@simplewebauthn/server'
 import { createClient } from '@/lib/supabase/server'
-import { getRpConfig, storeChallenge, listUserBiometricCredentials } from '@/lib/auth/webauthn'
+import { validateRequestOriginConsistency, storeChallenge, listUserBiometricCredentials } from '@/lib/auth/webauthn'
 
 export const dynamic = 'force-dynamic'
 
@@ -14,7 +14,11 @@ async function handleOptions(request: Request, documentId?: string) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
 
-    const { rpID } = getRpConfig(request)
+    const originCheck = validateRequestOriginConsistency(request)
+    if (!originCheck.ok) {
+      return NextResponse.json({ error: originCheck.error || 'Untrusted request origin' }, { status: 403 })
+    }
+    const { rpID } = originCheck.config
     const userCredentials = await listUserBiometricCredentials(user.id)
 
     if (userCredentials.length === 0) {
@@ -31,10 +35,12 @@ async function handleOptions(request: Request, documentId?: string) {
     const options = await generateAuthenticationOptions({
       rpID,
       allowCredentials,
-      userVerification: 'preferred',
+      userVerification: 'required',
     })
 
-    const challengeToken = storeChallenge(user.id, options.challenge, documentId)
+    const challengeToken = await storeChallenge(user.id, options.challenge, documentId, {
+      purpose: 'authenticate',
+    })
 
     return NextResponse.json({ options, challengeToken })
   } catch (err: unknown) {

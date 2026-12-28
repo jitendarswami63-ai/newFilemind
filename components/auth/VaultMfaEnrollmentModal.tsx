@@ -30,22 +30,16 @@ interface VaultMfaEnrollmentModalProps {
   onSuccess: () => void
 }
 
-function formatQrSvg(raw: string): string {
-  if (!raw) return ''
-  let clean = raw
-  if (clean.startsWith('data:image/svg+xml;utf-8,')) {
-    clean = clean.slice('data:image/svg+xml;utf-8,'.length)
+function getSafeQrImageSrc(raw: string): string | null {
+  if (!raw || typeof raw !== 'string') return null
+  const trimmed = raw.trim()
+  if (trimmed.startsWith('data:image/svg+xml') || trimmed.startsWith('data:image/png')) {
+    return trimmed
   }
-  try {
-    clean = decodeURIComponent(clean)
-  } catch {}
-  if (clean.includes('<svg') && !clean.includes('viewBox')) {
-    clean = clean.replace(
-      /<svg([^>]*)width="(\d+)"\s+height="(\d+)"/,
-      '<svg$1width="$2" height="$3" viewBox="0 0 $2 $3" shape-rendering="crispEdges"'
-    )
+  if (trimmed.startsWith('<svg')) {
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(trimmed)}`
   }
-  return clean
+  return null
 }
 
 export function VaultMfaEnrollmentModal({
@@ -303,11 +297,14 @@ export function VaultMfaEnrollmentModal({
             {activeTab === 'qr' && (
               <div className="flex flex-col items-center justify-center p-4 bg-[#F8F4EA] rounded-2xl border border-[#E5DED1] space-y-3">
                 <div className="bg-[#FFFCF5] p-3.5 rounded-xl shadow-2xs border border-[#E5DED1] flex items-center justify-center">
-                  {qrCodeSvg ? (
-                    <div
-                      className="w-56 h-56 flex items-center justify-center [&_svg]:w-full [&_svg]:h-full"
+                  {qrCodeSvg && getSafeQrImageSrc(qrCodeSvg) ? (
+                    <img
+                      src={getSafeQrImageSrc(qrCodeSvg) || ''}
+                      alt="Authenticator QR Code"
+                      width={224}
+                      height={224}
+                      className="w-56 h-56 object-contain"
                       style={{ imageRendering: 'pixelated' }}
-                      dangerouslySetInnerHTML={{ __html: formatQrSvg(qrCodeSvg) }}
                     />
                   ) : (
                     <div className="w-56 h-56 flex items-center justify-center text-[#777064]">
