@@ -7,6 +7,8 @@ import { getServerUserEntitlements } from '@/lib/subscription/plan-server'
 import { reconcileUserAiQuota, reserveUserAiQuota } from '@/lib/ai/telemetry/quota'
 import { createTelemetryRequestId } from '@/lib/ai/telemetry/recorder'
 import { isSameOrigin } from '@/lib/validation/origin'
+import { enforceRateLimit, rateLimitErrorResponse } from '@/lib/security/rate-limit'
+import { getUserByokKey } from '@/lib/security/byok-store'
 import { z } from 'zod'
 
 export const dynamic = 'force-dynamic'
@@ -56,6 +58,11 @@ export async function POST(request: NextRequest) {
     }
 
     const user = auth.user!
+
+    const rateLimit = await enforceRateLimit('ask_ai', 'user', user.id)
+    if (!rateLimit.allowed) {
+      return rateLimitErrorResponse(rateLimit)
+    }
 
     const entitlements = await getServerUserEntitlements(user.id, user.user_metadata, false)
     if (!entitlements.hasAiFeatures) {
@@ -340,10 +347,7 @@ export async function POST(request: NextRequest) {
       } catch {}
     }
 
-    const byokApiKey =
-      typeof user.app_metadata?.byok_gemini_key === 'string' && user.app_metadata.byok_gemini_key.trim()
-        ? user.app_metadata.byok_gemini_key.trim()
-        : undefined
+    const byokApiKey = await getUserByokKey(user.id)
 
     const isStrictFreeByok = !entitlements.isPaidPlan && Boolean(byokApiKey)
     const requestId = createTelemetryRequestId()

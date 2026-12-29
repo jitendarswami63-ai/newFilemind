@@ -19,8 +19,10 @@ export async function GET(request: Request) {
 
   const { searchParams } = new URL(request.url)
   const isPaginated = searchParams.has('page') || searchParams.has('limit')
-  const page = Math.max(1, parseInt(searchParams.get('page') || '1', 10))
-  const limit = Math.min(250, Math.max(1, parseInt(searchParams.get('limit') || (isPaginated ? '24' : '200'), 10)))
+  const rawPage = parseInt(searchParams.get('page') || '1', 10)
+  const rawLimit = parseInt(searchParams.get('limit') || (isPaginated ? '24' : '200'), 10)
+  const page = Number.isFinite(rawPage) && rawPage >= 1 ? rawPage : 1
+  const limit = Math.min(250, Math.max(1, Number.isFinite(rawLimit) ? rawLimit : isPaginated ? 24 : 200))
   const statusFilter = searchParams.get('status')
   const categoryFilter = searchParams.get('category')?.toLowerCase()
   const searchQuery = searchParams.get('q')?.trim()
@@ -46,10 +48,17 @@ export async function GET(request: Request) {
     .order(sortColumn, { ascending: sortOrder })
 
   if (statusFilter && statusFilter !== 'all') {
-    if (statusFilter === 'locked') {
+    const normalizedStatus = statusFilter.toLowerCase()
+    if (normalizedStatus === 'locked') {
       query = query.eq('is_locked', true)
+    } else if (normalizedStatus === 'ready' || normalizedStatus === 'completed') {
+      query = query.eq('status', 'completed').eq('embedding_status', 'completed')
+    } else if (normalizedStatus === 'failed') {
+      query = query.or('status.eq.failed,embedding_status.eq.failed')
+    } else if (normalizedStatus === 'processing') {
+      query = query.or('status.in.(pending,processing),and(status.eq.completed,embedding_status.in.(pending,processing))')
     } else {
-      query = query.eq('status', statusFilter)
+      query = query.eq('status', normalizedStatus)
     }
   }
 
@@ -151,14 +160,18 @@ export async function GET(request: Request) {
   }
 
   if (isPaginated) {
+    const safeTotal = typeof count === 'number' && Number.isFinite(count) ? Math.max(0, count) : 0
+    const safeTotalPages = safeTotal === 0 ? 0 : Math.ceil(safeTotal / limit)
     return NextResponse.json({
       documents: documents || [],
       pagination: needCount
         ? {
             page,
             limit,
-            total: count || 0,
-            totalPages: Math.ceil((count || 0) / limit),
+            total: safeTotal,
+            totalCount: safeTotal,
+            totalPages: safeTotalPages,
+            hasMore: page < safeTotalPages,
           }
         : undefined,
     })

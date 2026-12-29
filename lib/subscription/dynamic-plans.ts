@@ -216,8 +216,9 @@ export async function saveLivePlanConfigs(
   const nowIso = new Date().toISOString()
   const authorEmail = adminEmail || adminUser.email || 'Admin'
 
+  let savedInDatabase = false
   try {
-    await adminClient.from('website_content').upsert(
+    const { error: dbErr } = await adminClient.from('website_content').upsert(
       {
         id: 'pricing_plans',
         published_content: {
@@ -233,23 +234,47 @@ export async function saveLivePlanConfigs(
       },
       { onConflict: 'id' }
     )
+    if (!dbErr) {
+      savedInDatabase = true
+    }
   } catch {}
 
-  const currentMetadata = adminUser.app_metadata || {}
-  const updatePayload = {
-    ...currentMetadata,
-    custom_plans: mergedPlans,
-    custom_storage_packs: mergedPacks,
-    custom_plans_updated_at: nowIso,
-    custom_plans_updated_by: authorEmail,
-  }
+  const currentMetadata = { ...(adminUser.app_metadata || {}) }
+  if (savedInDatabase) {
+    // Keep custom plan payloads out of JWT metadata to avoid multi-chunk cookie bloat.
+    if (
+      'custom_plans' in currentMetadata ||
+      'custom_storage_packs' in currentMetadata ||
+      'custom_plans_updated_at' in currentMetadata ||
+      'custom_plans_updated_by' in currentMetadata
+    ) {
+      await adminClient.auth.admin
+        .updateUserById(adminUser.id, {
+          app_metadata: {
+            custom_plans: null,
+            custom_storage_packs: null,
+            custom_plans_updated_at: null,
+            custom_plans_updated_by: null,
+          } as unknown as Record<string, unknown>,
+        })
+        .catch(() => {})
+    }
+  } else {
+    const updatePayload = {
+      ...currentMetadata,
+      custom_plans: mergedPlans,
+      custom_storage_packs: mergedPacks,
+      custom_plans_updated_at: nowIso,
+      custom_plans_updated_by: authorEmail,
+    }
 
-  const { error } = await adminClient.auth.admin.updateUserById(adminUser.id, {
-    app_metadata: updatePayload,
-  })
+    const { error } = await adminClient.auth.admin.updateUserById(adminUser.id, {
+      app_metadata: updatePayload,
+    })
 
-  if (error) {
-    throw new Error(`Failed to persist dynamic plan configuration: ${error.message}`)
+    if (error) {
+      throw new Error(`Failed to persist dynamic plan configuration: ${error.message}`)
+    }
   }
 
   const updatedResult: LivePlanConfigsResult = {
@@ -273,14 +298,13 @@ export async function resetLivePlanConfigs(adminEmail?: string): Promise<LivePla
       await adminClient.from('website_content').delete().eq('id', 'pricing_plans')
     } catch {}
 
-    const meta = { ...(adminUser.app_metadata || {}) }
-    delete meta.custom_plans
-    delete meta.custom_storage_packs
-    delete meta.custom_plans_updated_at
-    delete meta.custom_plans_updated_by
-
     await adminClient.auth.admin.updateUserById(adminUser.id, {
-      app_metadata: meta,
+      app_metadata: {
+        custom_plans: null,
+        custom_storage_packs: null,
+        custom_plans_updated_at: null,
+        custom_plans_updated_by: null,
+      } as unknown as Record<string, unknown>,
     })
   }
 

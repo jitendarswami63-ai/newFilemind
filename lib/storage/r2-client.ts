@@ -3,7 +3,11 @@ import { S3Client } from '@aws-sdk/client-s3'
 let r2ClientInstance: S3Client | null = null
 
 export function getR2BucketName(): string {
-  return process.env.R2_BUCKET_NAME || 'filemind-documents'
+  const bucket = process.env.R2_BUCKET_NAME?.trim()
+  if (!bucket) {
+    throw new Error('R2_BUCKET_NAME is not configured. Refusing to fall back to a default bucket.')
+  }
+  return bucket
 }
 
 export function getR2Endpoint(): string {
@@ -18,9 +22,10 @@ export function getR2Endpoint(): string {
 }
 
 export function isR2Configured(): boolean {
-  const hasKeys = Boolean(process.env.R2_ACCESS_KEY_ID && process.env.R2_SECRET_ACCESS_KEY)
-  const hasEndpoint = Boolean(process.env.R2_ENDPOINT || process.env.CLOUDFLARE_ACCOUNT_ID)
-  return hasKeys && hasEndpoint
+  const hasBucket = Boolean(process.env.R2_BUCKET_NAME?.trim())
+  const hasKeys = Boolean(process.env.R2_ACCESS_KEY_ID?.trim() && process.env.R2_SECRET_ACCESS_KEY?.trim())
+  const hasEndpoint = Boolean(process.env.R2_ENDPOINT?.trim() || process.env.CLOUDFLARE_ACCOUNT_ID?.trim())
+  return hasBucket && hasKeys && hasEndpoint
 }
 
 export function getR2Client(): S3Client {

@@ -7,6 +7,23 @@ import { storageService, StorageProvider } from '@/lib/storage/storage-service'
 
 export const dynamic = 'force-dynamic'
 
+function isMissingStorageProviderColumnError(
+  error?: { code?: string | null; message?: string | null } | null
+): boolean {
+  return Boolean(
+    error &&
+      error.code === '42703' &&
+      typeof error.message === 'string' &&
+      /storage_provider/i.test(error.message)
+  )
+}
+
+function isNotFoundError(
+  error?: { code?: string | null; message?: string | null } | null
+): boolean {
+  return Boolean(error && error.code === 'PGRST116')
+}
+
 export async function GET(
   request: Request,
   { params }: { params: Promise<{ id: string }> }
@@ -34,15 +51,27 @@ export async function GET(
       .eq('user_id', user.id)
       .single()
 
-    if (error && (error.code === '42703' || error.message?.includes('is_locked') || error.message?.includes('storage_provider'))) {
+    if (isMissingStorageProviderColumnError(error)) {
       const fallback = await supabase
         .from('documents')
-        .select('filename, storage_path')
+        .select('filename, storage_path, is_locked')
         .eq('id', id)
         .eq('user_id', user.id)
         .single()
-      doc = fallback.data ? { ...fallback.data, is_locked: false, storage_provider: undefined } : null
+      doc = fallback.data ? { ...fallback.data, storage_provider: undefined } : null
       error = fallback.error
+    }
+
+    // Fail closed if a non-404 database error prevented reading lock status reliably.
+    if (error && !isNotFoundError(error)) {
+      console.error('[Download API] Failed to verify document lock status:', error)
+      return NextResponse.json(
+        {
+          error: 'Unable to verify document authorization state. Please try again later.',
+          code: 'LOCK_STATUS_UNAVAILABLE',
+        },
+        { status: 503 }
+      )
     }
 
     let recipientAllowDownload = true
@@ -71,25 +100,38 @@ export async function GET(
           process.env.NEXT_PUBLIC_SUPABASE_URL!,
           process.env.SUPABASE_SERVICE_ROLE_KEY!
         )
-        const { data: sharedDoc, error: sharedErr } = await adminSupabase
+        let { data: sharedDoc, error: sharedErr } = await adminSupabase
           .from('documents')
           .select('filename, storage_path, storage_provider, is_locked')
           .eq('id', id)
           .single()
 
+        if (isMissingStorageProviderColumnError(sharedErr)) {
+          const sharedFallback = await adminSupabase
+            .from('documents')
+            .select('filename, storage_path, is_locked')
+            .eq('id', id)
+            .single()
+          sharedDoc = sharedFallback.data
+            ? { ...sharedFallback.data, storage_provider: undefined }
+            : null
+          sharedErr = sharedFallback.error
+        }
+
+        if (sharedErr && !isNotFoundError(sharedErr)) {
+          console.error('[Download API] Failed to verify shared document lock status:', sharedErr)
+          return NextResponse.json(
+            {
+              error: 'Unable to verify document authorization state. Please try again later.',
+              code: 'LOCK_STATUS_UNAVAILABLE',
+            },
+            { status: 503 }
+          )
+        }
+
         if (sharedDoc) {
           doc = sharedDoc
           error = null
-        } else if (sharedErr && (sharedErr.code === '42703' || sharedErr.message?.includes('storage_provider'))) {
-          const { data: sharedFallback } = await adminSupabase
-            .from('documents')
-            .select('filename, storage_path')
-            .eq('id', id)
-            .single()
-          if (sharedFallback) {
-            doc = { ...sharedFallback, is_locked: false, storage_provider: undefined }
-            error = null
-          }
         }
       }
     }
@@ -98,7 +140,22 @@ export async function GET(
       return NextResponse.json({ error: 'Document not found or access denied' }, { status: 404 })
     }
 
-    if (doc.is_locked) {
+    // Never issue a signed URL when lock status cannot be established as an explicit boolean.
+    if (typeof doc.is_locked !== 'boolean') {
+      console.error('[Download API] Document lock status missing or invalid for id:', id)
+      return NextResponse.json(
+        {
+          error: 'Unable to verify document authorization state. Please try again later.',
+          code: 'LOCK_STATUS_UNAVAILABLE',
+        },
+        { status: 503 }
+      )
+    }
+
+    const isEncryptedObject =
+      typeof doc.storage_path === 'string' && doc.storage_path.toLowerCase().endsWith('.enc')
+
+    if (doc.is_locked || isEncryptedObject) {
       const isLeaseActive = await hasActiveBiometricLease(user.id, id)
       if (!isLeaseActive) {
         return NextResponse.json(
@@ -146,9 +203,9 @@ export async function GET(
       storagePath: doc.storage_path,
     })
   } catch (err: unknown) {
-    console.error('[Download API] Unexpected error:', err)
+    console.error('[Download API] Unexpected error:', err instanceof Error ? err.message : 'error')
     return NextResponse.json(
-      { error: err instanceof Error ? err.message : 'Internal server error generating viewer URL' },
+      { error: 'Unable to generate document viewer URL. Please try again.' },
       { status: 500 }
     )
   }

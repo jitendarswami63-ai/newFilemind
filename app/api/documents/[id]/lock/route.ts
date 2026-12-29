@@ -5,6 +5,7 @@ import { verifyVaultAccess } from '@/lib/auth/vault-mfa'
 import { envelopeEncryptDocument, envelopeDecryptDocument } from '@/lib/crypto/document-encryption'
 import { getServiceRoleClient, listUserBiometricCredentials } from '@/lib/auth/webauthn'
 import { storageService, StorageProvider } from '@/lib/storage/storage-service'
+import { invalidateUserSearchCache } from '@/lib/search/search-cache'
 
 export const dynamic = 'force-dynamic'
 
@@ -67,12 +68,14 @@ export async function POST(
   }
 
   let plaintextBuffer: Buffer
+  let originalProvider: StorageProvider
   try {
-    const { buffer } = await storageService.downloadBuffer(
+    const downloaded = await storageService.downloadBuffer(
       doc.storage_path,
       (doc.storage_provider as StorageProvider) || undefined
     )
-    plaintextBuffer = buffer
+    plaintextBuffer = downloaded.buffer
+    originalProvider = downloaded.provider
   } catch {
     return NextResponse.json({ error: 'Failed to retrieve document from storage' }, { status: 500 })
   }
@@ -104,16 +107,26 @@ export async function POST(
     await storageService.uploadBuffer(
       encryptedStoragePath,
       envelope.ciphertextBuffer,
-      'application/octet-stream'
+      'application/octet-stream',
+      originalProvider,
+      { ifNoneMatch: '*' }
     )
   } catch (uploadErr) {
+    const msg = uploadErr instanceof Error ? uploadErr.message : String(uploadErr)
+    const isPreconditionConflict =
+      /PreconditionFailed|412|already exists|duplicate/i.test(msg)
     return NextResponse.json(
-      { error: `Failed to save encrypted document to vault: ${uploadErr instanceof Error ? uploadErr.message : String(uploadErr)}` },
-      { status: 500 }
+      {
+        error: isPreconditionConflict
+          ? 'A lock operation is already in progress for this document.'
+          : `Failed to save encrypted document to vault: ${msg}`,
+      },
+      { status: isPreconditionConflict ? 409 : 500 }
     )
   }
 
-  const { error: updateError } = await supabaseAdmin
+  // Atomic CAS update: transition only if the document is still unlocked at the exact expected storage_path.
+  const { data: updatedRow, error: updateError } = await supabaseAdmin
     .from('documents')
     .update({
       is_locked: true,
@@ -128,13 +141,39 @@ export async function POST(
     })
     .eq('id', documentId)
     .eq('user_id', user.id)
+    .eq('is_locked', false)
+    .eq('storage_path', doc.storage_path)
+    .select('id')
+    .maybeSingle()
 
   if (updateError) {
-    await storageService.deleteFile(encryptedStoragePath, (doc.storage_provider as StorageProvider) || undefined)
+    await storageService.deleteFile(encryptedStoragePath, originalProvider)
     return NextResponse.json({ error: `Failed to update document security status: ${updateError.message}` }, { status: 500 })
   }
 
-  await storageService.deleteFile(doc.storage_path, (doc.storage_provider as StorageProvider) || undefined)
+  if (!updatedRow) {
+    await storageService.deleteFile(encryptedStoragePath, originalProvider)
+    return NextResponse.json(
+      { error: 'Document state changed concurrently. Please refresh and try again.' },
+      { status: 409 }
+    )
+  }
+
+  // Revoke any active public shares so locked documents are no longer exposed via public links.
+  // Note: /api/share/[token]/content also independently enforces a 403 guard on is_locked / .enc.
+  const { error: shareRevokeError } = await supabaseAdmin
+    .from('document_shares')
+    .update({ revoked_at: new Date().toISOString() })
+    .eq('document_id', documentId)
+    .eq('sharing_mode', 'public')
+    .is('revoked_at', null)
+
+  if (shareRevokeError && shareRevokeError.code !== '42P01') {
+    console.warn(`[DocumentLock] Public share revocation warning for ${documentId}:`, shareRevokeError.message)
+  }
+
+  await storageService.deleteFile(doc.storage_path, originalProvider)
+  invalidateUserSearchCache(user.id)
 
   return NextResponse.json({
     success: true,

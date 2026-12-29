@@ -1,6 +1,7 @@
 import { NextRequest } from 'next/server'
 import { validatePublicShareToken } from '@/lib/sharing/share-service'
 import { storageService, StorageProvider } from '@/lib/storage/storage-service'
+import { extractTrustedClientIp } from '@/lib/security/rate-limit'
 
 export const dynamic = 'force-dynamic'
 
@@ -14,14 +15,16 @@ export async function GET(request: NextRequest, context: RouteContext) {
     const { searchParams } = new URL(request.url)
     const isDownload = searchParams.get('download') === 'true'
 
-    const forwardedFor = request.headers.get('x-forwarded-for') || '127.0.0.1'
-    const clientIp = forwardedFor.split(',')[0].trim()
+    const clientIp = extractTrustedClientIp(request)
 
     const validation = await validatePublicShareToken(token, clientIp)
 
     if (!validation.valid || !validation.share || !validation.document) {
       if (validation.reason === 'RATE_LIMITED') {
-        return new Response('Too many requests. Please try again shortly.', { status: 429 })
+        return new Response('Too many requests. Please try again shortly.', {
+          status: 429,
+          headers: { 'Retry-After': '300' },
+        })
       }
       if (validation.reason === 'REVOKED') {
         return new Response('This share link has been revoked.', { status: 410 })
@@ -33,6 +36,16 @@ export async function GET(request: NextRequest, context: RouteContext) {
     }
 
     const { share, document: doc } = validation
+
+    // Defense-in-depth: never serve locked documents or raw encrypted .enc ciphertext via public share
+    const isEncryptedObject =
+      typeof doc.storage_path === 'string' && doc.storage_path.toLowerCase().endsWith('.enc')
+    if (typeof doc.is_locked !== 'boolean' || doc.is_locked || isEncryptedObject) {
+      return new Response(
+        JSON.stringify({ error: 'This document is protected and cannot be accessed via a public share link.' }),
+        { status: 403, headers: { 'Content-Type': 'application/json' } }
+      )
+    }
 
     // Enforce download permission server-side
     if (isDownload && !share.allow_download) {

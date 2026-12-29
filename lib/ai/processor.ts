@@ -66,6 +66,7 @@ import {
 } from './telemetry/usage-extractors'
 import { reconcileUserAiQuota } from './telemetry/quota'
 import { getServerUserTier } from '@/lib/subscription/plan-server'
+import { getUserByokKey } from '@/lib/security/byok-store'
 import type { BillingTier, TelemetryContext } from './providers/types'
 
 export {
@@ -930,14 +931,7 @@ export async function processDocument(
 
     let effectiveApiKey = apiKeyOverride?.trim() || ''
     if (!effectiveApiKey) {
-      try {
-        const adminClient = getServiceRoleClient()
-        const { data: ownerData } = await adminClient.auth.admin.getUserById(authoritativeUserId)
-        const ownerByok = ownerData?.user?.app_metadata?.byok_gemini_key
-        if (typeof ownerByok === 'string' && ownerByok.trim()) {
-          effectiveApiKey = ownerByok.trim()
-        }
-      } catch {}
+      effectiveApiKey = (await getUserByokKey(authoritativeUserId)) || ''
     }
 
     const apiKey = effectiveApiKey || process.env.GEMINI_API_KEY

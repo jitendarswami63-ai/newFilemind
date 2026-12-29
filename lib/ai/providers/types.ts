@@ -24,6 +24,8 @@ export interface TelemetryContext {
   isCrossProviderFallback?: boolean
   _attemptCounter?: { current: number }
   _totals?: { tokens: number; costUsd: number }
+  _deferTelemetry?: boolean
+  _pendingTelemetry?: Array<Promise<unknown>>
 }
 
 export interface ProviderUsageMetrics {

@@ -7,7 +7,11 @@
     "build": "next build",
     "start": "node --max-http-header-size=65536 node_modules/next/dist/bin/next start",
     "lint": "eslint",
-    "test": "node tests/test_bulk_upload_suite.mjs && node tests/test_optimization_suite.js && node tests/test_hybrid_search_relevance.mjs && node tests/test_ask_ai_suite.mjs && node tests/test_pdf_limits_suite.mjs && node tests/test_pdf_splitting_suite.mjs && node tests/test_hybrid_pdf_pipeline.mjs && node tests/test_ask_ai_bugfixes_suite.mjs && node tests/test_ask_ai_rootcause_fixes.mjs && node tests/test_conversation_persistence_suite.mjs && node tests/test_deepgram_speech_suite.mjs && node tests/test_provider_evaluation_suite.mjs && node tests/test_vault_mfa_suite.mjs && node tests/test_biometric_vault_suite.mjs && node tests/test_redirect_verification.mjs && node tests/test_seo_verification.mjs && node tests/test_ai_usage_intelligence_suite.mjs && node tests/test_maintenance_mode_suite.mjs && node tests/test_otp_workflow_suite.mjs && node tests/test_stalled_extraction_recovery_suite.mjs && node tests/test_ai_source_highlighting_suite.mjs",
+    "test": "node tests/test_bulk_upload_suite.mjs && node tests/test_optimization_suite.js && node tests/test_hybrid_search_relevance.mjs && node tests/test_ask_ai_suite.mjs && node tests/test_pdf_limits_suite.mjs && node tests/test_pdf_splitting_suite.mjs && node tests/test_hybrid_pdf_pipeline.mjs && node tests/test_ask_ai_bugfixes_suite.mjs && node tests/test_ask_ai_rootcause_fixes.mjs && node tests/test_conversation_persistence_suite.mjs && node tests/test_deepgram_speech_suite.mjs && node tests/test_provider_evaluation_suite.mjs && node tests/test_vault_mfa_suite.mjs && node tests/test_biometric_vault_suite.mjs && node tests/test_redirect_verification.mjs && node tests/test_seo_verification.mjs && node tests/test_ai_usage_intelligence_suite.mjs && node tests/test_maintenance_mode_suite.mjs && node tests/test_otp_workflow_suite.mjs && node tests/test_stalled_extraction_recovery_suite.mjs && node tests/test_ai_source_highlighting_suite.mjs && node tests/test_search_session_store_suite.mjs && node tests/test_search_performance_suite.mjs && node tests/test_ai_command_center_suite.mjs && node tests/test_model_allocation_suite.mjs",
+    "test:model-allocations": "node tests/test_model_allocation_suite.mjs",
+    "test:ai-command-center": "node tests/test_ai_command_center_suite.mjs",
+    "test:search-perf": "node tests/test_search_performance_suite.mjs",
+    "test:search-persistence": "node tests/test_search_session_store_suite.mjs",
     "test:highlighting": "node tests/test_ai_source_highlighting_suite.mjs",
     "test:recovery": "node tests/test_stalled_extraction_recovery_suite.mjs",
     "test:bulk": "node tests/test_bulk_upload_suite.mjs",
@@ -56,12 +60,12 @@
   "devDependencies": {
     "@tailwindcss/postcss": "^4",
     "@types/node": "^20",
-    "@types/react": "^19",
+    "@types/react": "19.3.4",
     "@types/react-dom": "^19",
     "eslint": "^9",
     "eslint-config-next": "^16.4.6",
     "puppeteer-core": "^25.16.0",
     "tailwindcss": "^4",
-    "typescript": "^5"
+    "typescript": "5.9.3"
   }
 }

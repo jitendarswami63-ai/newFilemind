@@ -1,6 +1,10 @@
 import { NextResponse, type NextRequest } from 'next/server'
 import { createServerClient } from '@supabase/ssr'
 import type { EmailOtpType } from '@supabase/supabase-js'
+import {
+  buildSafeOAuthRedirectUrl,
+  sanitizeCallbackNextPath,
+} from '@/lib/auth/oauth-redirect'
 
 export const dynamic = 'force-dynamic'
 
@@ -12,18 +16,6 @@ const VALID_EMAIL_OTP_TYPES = new Set<EmailOtpType>([
   'email_change',
   'email',
 ])
-
-function buildRedirectUrl(request: NextRequest, origin: string, path: string): string {
-  const forwardedHost = request.headers.get('x-forwarded-host')
-  const isLocalEnv = process.env.NODE_ENV === 'development'
-  if (isLocalEnv) {
-    return `${origin}${path}`
-  }
-  if (forwardedHost) {
-    return `https://${forwardedHost}${path}`
-  }
-  return `${origin}${path}`
-}
 
 function classifyCallbackError(err: { code?: string; message?: string } | null | undefined, upstreamErrorCode?: string | null): string {
   const code = (err?.code || upstreamErrorCode || '').toLowerCase()
@@ -39,14 +31,14 @@ function classifyCallbackError(err: { code?: string; message?: string } | null |
 }
 
 export async function GET(request: NextRequest) {
-  const { searchParams, origin } = new URL(request.url)
+  const { searchParams } = new URL(request.url)
   const code = searchParams.get('code')
   const tokenHash = searchParams.get('token_hash')
   const rawType = searchParams.get('type')
   const upstreamError = searchParams.get('error')
   const upstreamErrorCode = searchParams.get('error_code')
   const nextParam = searchParams.get('next')
-  const next = nextParam && nextParam.startsWith('/') && !nextParam.startsWith('//') && !nextParam.startsWith('/\\') ? nextParam : '/'
+  const next = sanitizeCallbackNextPath(nextParam)
 
   const redirectWithCookies = (targetUrl: string, cookiesToSet: Array<{ name: string; value: string; options?: Record<string, unknown> }>) => {
     const response = NextResponse.redirect(targetUrl)
@@ -77,7 +69,7 @@ export async function GET(request: NextRequest) {
   if (code) {
     const { data, error } = await supabase.auth.exchangeCodeForSession(code)
     if (!error && data?.session) {
-      return redirectWithCookies(buildRedirectUrl(request, origin, next), pendingCookies)
+      return redirectWithCookies(buildSafeOAuthRedirectUrl(next), pendingCookies)
     }
     lastAuthError = error
   }
@@ -88,7 +80,7 @@ export async function GET(request: NextRequest) {
       type: rawType as EmailOtpType,
     })
     if (!error && (data?.session || data?.user)) {
-      return redirectWithCookies(buildRedirectUrl(request, origin, next), pendingCookies)
+      return redirectWithCookies(buildSafeOAuthRedirectUrl(next), pendingCookies)
     }
     lastAuthError = error
   }
@@ -97,7 +89,7 @@ export async function GET(request: NextRequest) {
     ? classifyCallbackError(lastAuthError, upstreamErrorCode)
     : 'verification_link_failed'
 
-  const errorUrl = new URL(buildRedirectUrl(request, origin, '/login'))
+  const errorUrl = new URL(buildSafeOAuthRedirectUrl('/login'))
   errorUrl.searchParams.set('error', mappedError)
   if (next !== '/') {
     errorUrl.searchParams.set('next', next)

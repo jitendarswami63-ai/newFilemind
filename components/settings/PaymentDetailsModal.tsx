@@ -1,6 +1,7 @@
 'use client'
 
 import React, { useState, useEffect } from 'react'
+import { createPortal } from 'react-dom'
 import {
   X,
   CheckCircle2,
@@ -17,6 +18,26 @@ import {
   Loader2,
 } from 'lucide-react'
 import { formatINR } from '@/lib/subscription/plans'
+import { PrintableReceipt } from './PrintableReceipt'
+
+const RECEIPT_PRINT_CSS = `
+@media print {
+  body > *:not(#filemind-receipt-print-root) {
+    display: none !important;
+  }
+  #filemind-receipt-print-root {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+  }
+  @page {
+    margin: 12mm;
+  }
+}
+`
 
 export interface PaymentItem {
   id?: string
@@ -148,103 +169,25 @@ export function PaymentDetailsModal({
 
   const invoiceNumber = `RCPT-${paymentDate.getFullYear()}${String(paymentDate.getMonth() + 1).padStart(2, '0')}-${(payment.paymentId || payment.id || 'TX').slice(-6).toUpperCase()}`
 
+  const receiptCategoryLabel =
+    payment.type === 'subscription' ? 'Plan Tier Entitlement' : 'Vault Storage Capacity'
+
   const handlePrint = () => {
-    const printWindow = window.open('', '_blank', 'width=750,height=850')
-    if (!printWindow) {
-      window.print()
-      return
+    const previousTitle = document.title
+    const safeTitleRef = (payment.paymentId || invoiceNumber).replace(/[\r\n<>]/g, '')
+    document.title = `Payment Receipt - ${safeTitleRef}`
+
+    const restoreTitle = () => {
+      document.title = previousTitle
+      window.removeEventListener('afterprint', restoreTitle)
     }
-    const htmlContent = `<!DOCTYPE html>
-<html>
-<head>
-  <meta charset="utf-8" />
-  <title>Payment Receipt - ${payment.paymentId || invoiceNumber}</title>
-  <style>
-    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; padding: 40px; color: #292720; background: #fff; margin: 0; }
-    .header { display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2px solid #E5DED1; padding-bottom: 20px; margin-bottom: 24px; }
-    .brand-title { font-size: 24px; font-weight: 800; color: #9C7D47; letter-spacing: -0.5px; }
-    .brand-sub { font-size: 12px; color: #777064; margin-top: 4px; }
-    .badge { display: inline-block; padding: 4px 12px; background: #EBF7EE; color: #1E7E34; border: 1px solid #C3E6CB; border-radius: 9999px; font-size: 11px; font-weight: 700; text-transform: uppercase; }
-    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin: 24px 0; }
-    .box { background: #FAF5EC; border: 1px solid #E5DED1; border-radius: 8px; padding: 12px 14px; }
-    .label { font-size: 11px; color: #777064; font-weight: 600; text-transform: uppercase; margin-bottom: 4px; }
-    .val { font-size: 13px; font-weight: 700; color: #292720; font-family: monospace; word-break: break-all; }
-    .table { width: 100%; border-collapse: collapse; margin-top: 24px; }
-    .table th { text-align: left; padding: 10px; border-bottom: 1px solid #E5DED1; font-size: 11px; color: #777064; text-transform: uppercase; }
-    .table td { padding: 12px 10px; border-bottom: 1px solid #FAF5EC; font-size: 13px; }
-    .total-row { font-size: 15px; font-weight: 800; border-top: 2px solid #292720; }
-    .footer { margin-top: 40px; border-top: 1px solid #E5DED1; padding-top: 16px; font-size: 11px; color: #777064; text-align: center; }
-  </style>
-</head>
-<body>
-  <div class="header">
-    <div>
-      <div class="brand-title">FILEMIND</div>
-      <div class="brand-sub">AI-Powered Document & File Management Platform</div>
-      <div style="font-size: 12px; color: #777064; margin-top: 6px;">www.filemindhub.xyz</div>
-    </div>
-    <div style="text-align: right;">
-      <div class="badge">Payment Paid & Verified</div>
-      <div style="font-size: 12px; color: #777064; margin-top: 6px; font-weight: 600;">Receipt Ref: ${invoiceNumber}</div>
-      <div style="font-size: 11px; color: #777064; margin-top: 2px;">Date: ${formattedDate} ${formattedTime}</div>
-    </div>
-  </div>
+    window.addEventListener('afterprint', restoreTitle)
 
-  <div class="grid">
-    <div class="box">
-      <div class="label">Billed To</div>
-      <div style="font-weight: 700; color: #292720;">${userName || 'FileMind User'}</div>
-      <div style="font-size: 12px; color: #777064;">${userEmail || 'N/A'}</div>
-    </div>
-    <div class="box">
-      <div class="label">Payment Processing</div>
-      <div style="font-weight: 700; color: #292720;">Razorpay Secure Gateway</div>
-      <div style="font-size: 12px; color: #777064;">256-bit SSL Encrypted • PCI-DSS Level 1</div>
-    </div>
-    <div class="box">
-      <div class="label">Payment ID</div>
-      <div class="val">${payment.paymentId || 'N/A'}</div>
-    </div>
-    <div class="box">
-      <div class="label">Order Reference</div>
-      <div class="val">${payment.orderId || 'N/A'}</div>
-    </div>
-  </div>
-
-  <table class="table">
-    <thead>
-      <tr>
-        <th>Item Description</th>
-        <th>Category</th>
-        <th style="text-align: right;">Amount</th>
-      </tr>
-    </thead>
-    <tbody>
-      <tr>
-        <td style="font-weight: 600;">${itemName}</td>
-        <td>${payment.type === 'subscription' ? 'Plan Tier Entitlement' : 'Vault Storage Capacity'}</td>
-        <td style="text-align: right; font-weight: 700;">₹${amount.toFixed(2)}</td>
-      </tr>
-      <tr class="total-row">
-        <td>Total Paid</td>
-        <td>Verified Settlement</td>
-        <td style="text-align: right; color: #9C7D47;">₹${amount.toFixed(2)}</td>
-      </tr>
-    </tbody>
-  </table>
-
-  <div class="footer">
-    Thank you for choosing FileMind. This is a computer-generated payment receipt for your records.
-  </div>
-</body>
-</html>`
-    printWindow.document.write(htmlContent)
-    printWindow.document.close()
-    printWindow.focus()
-    setTimeout(() => {
-      printWindow.print()
-      printWindow.close()
-    }, 250)
+    try {
+      window.print()
+    } finally {
+      setTimeout(restoreTitle, 1000)
+    }
   }
 
   const handleCopyFullReceipt = () => {
@@ -262,10 +205,12 @@ Payment Gateway: Razorpay Secure`
   }
 
   return (
-    <div
-      onClick={onClose}
-      className="fixed inset-0 z-50 bg-[#1B1D21]/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto animate-in fade-in duration-150"
-    >
+    <>
+      <style>{RECEIPT_PRINT_CSS}</style>
+      <div
+        onClick={onClose}
+        className="fixed inset-0 z-50 bg-[#1B1D21]/60 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto animate-in fade-in duration-150 print:hidden"
+      >
       <div
         onClick={(e) => e.stopPropagation()}
         className="w-full max-w-xl bg-[#FFFCF5] border border-[#E5DED1] rounded-2xl shadow-2xl p-6 sm:p-7 space-y-5 relative max-h-[92vh] overflow-y-auto"
@@ -491,5 +436,25 @@ Payment Gateway: Razorpay Secure`
         </div>
       </div>
     </div>
+    {typeof document !== 'undefined'
+      ? createPortal(
+          <div id="filemind-receipt-print-root" className="hidden print:block">
+            <PrintableReceipt
+              invoiceNumber={invoiceNumber}
+              formattedDate={formattedDate}
+              formattedTime={formattedTime}
+              userName={userName}
+              userEmail={userEmail}
+              paymentId={payment.paymentId}
+              orderId={payment.orderId}
+              itemName={itemName}
+              categoryLabel={receiptCategoryLabel}
+              amount={amount}
+            />
+          </div>,
+          document.body
+        )
+      : null}
+    </>
   )
 }

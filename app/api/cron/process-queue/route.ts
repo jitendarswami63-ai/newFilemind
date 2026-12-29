@@ -8,6 +8,7 @@ import {
   isFreeTierStorageDocument,
 } from '@/lib/ai/indexing-budget'
 import { processUniversalFile } from '@/lib/files/processing-engine'
+import { getUserByokKey } from '@/lib/security/byok-store'
 
 export const maxDuration = 60
 export const dynamic = 'force-dynamic'
@@ -136,14 +137,7 @@ async function handleCronWorker(request: Request) {
       })
       if (targetDoc?.id) {
         const waveStartTime = Date.now()
-        let ownerByok: string | undefined
-        try {
-          const { data: ownerData } = await serviceClient.auth.admin.getUserById(targetDoc.user_id)
-          const rawKey = ownerData?.user?.app_metadata?.byok_gemini_key
-          if (typeof rawKey === 'string' && rawKey.trim()) {
-            ownerByok = rawKey.trim()
-          }
-        } catch {}
+        const ownerByok = await getUserByokKey(targetDoc.user_id)
 
         const remainingBudgetMs = Math.max(10_000, 45_000 - (Date.now() - startTime))
         const indexed = await indexDocument(targetDoc.id, ownerByok, {

@@ -623,9 +623,50 @@ export async function acquireIndexingLock(
   }
 
   // Reclaim paused cooldown waves (locked_at IS NULL) or stale worker waves (locked_at >= STALE_INDEXING_LOCK_MS)
-  const fallbackToken = crypto.randomUUID()
+  const { data: currentIdx } = await client
+    .from('documents')
+    .select('status, embedding_status, embedding_attempts, embedding_locked_at, embedding_error')
+    .eq('id', documentId)
+    .eq('user_id', authoritativeUserId)
+    .maybeSingle()
+
+  if (
+    !currentIdx ||
+    currentIdx.status !== 'completed' ||
+    (currentIdx.embedding_status !== 'pending' && currentIdx.embedding_status !== 'processing')
+  ) {
+    return null
+  }
+
+  const currentAttempts = typeof currentIdx.embedding_attempts === 'number' ? currentIdx.embedding_attempts : 0
   const staleLockIso = new Date(Date.now() - STALE_INDEXING_LOCK_MS).toISOString()
+  const isStaleLocked = Boolean(currentIdx.embedding_locked_at && currentIdx.embedding_locked_at < staleLockIso)
+  const isPausedCooldown =
+    !currentIdx.embedding_locked_at &&
+    typeof currentIdx.embedding_error === 'string' &&
+    /paused|time-budgeted|cooling down/i.test(currentIdx.embedding_error)
+
+  // Cap crashed/stale-locked retry loops at 3 attempts so broken docs transition to 'failed' instead of spinning forever
+  if (isStaleLocked && currentAttempts >= 3) {
+    const nowIso = new Date().toISOString()
+    await client
+      .from('documents')
+      .update({
+        embedding_status: 'failed',
+        embedding_locked_at: null,
+        embedding_token: null,
+        embedding_error: 'Embedding generation failed after 3 attempts (worker stalled or timed out). Click Retry to reindex.',
+        updated_at: nowIso,
+      })
+      .eq('id', documentId)
+      .eq('user_id', authoritativeUserId)
+      .eq('embedding_status', 'processing')
+    return null
+  }
+
+  const fallbackToken = crypto.randomUUID()
   const nowIso = new Date().toISOString()
+  const nextAttempts = isPausedCooldown ? currentAttempts : currentAttempts + 1
 
   const { data: resumed } = await client
     .from('documents')
@@ -633,6 +674,7 @@ export async function acquireIndexingLock(
       embedding_status: 'processing',
       embedding_started_at: nowIso,
       embedding_locked_at: nowIso,
+      embedding_attempts: nextAttempts,
       embedding_token: fallbackToken,
       embedding_error: null,
       updated_at: nowIso,

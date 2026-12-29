@@ -1,7 +1,7 @@
 import { NextResponse } from 'next/server'
 import { generateRegistrationOptions } from '@simplewebauthn/server'
 import { createClient } from '@/lib/supabase/server'
-import { getRpConfig, storeChallenge, listUserBiometricCredentials } from '@/lib/auth/webauthn'
+import { validateRequestOriginConsistency, storeChallenge, listUserBiometricCredentials } from '@/lib/auth/webauthn'
 import { getServerUserTier } from '@/lib/subscription/plan-server'
 
 export const dynamic = 'force-dynamic'
@@ -26,7 +26,11 @@ export async function POST(request: Request) {
       )
     }
 
-    const { rpName, rpID } = getRpConfig(request)
+    const originCheck = validateRequestOriginConsistency(request)
+    if (!originCheck.ok) {
+      return NextResponse.json({ error: originCheck.error || 'Untrusted request origin' }, { status: 403 })
+    }
+    const { rpName, rpID } = originCheck.config
     const existingCreds = await listUserBiometricCredentials(user.id)
 
     const excludeCredentials = existingCreds.map((c) => ({
@@ -48,7 +52,9 @@ export async function POST(request: Request) {
       },
     })
 
-    const challengeToken = storeChallenge(user.id, options.challenge)
+    const challengeToken = await storeChallenge(user.id, options.challenge, undefined, {
+      purpose: 'register',
+    })
 
     return NextResponse.json({ options, challengeToken })
   } catch (err: unknown) {

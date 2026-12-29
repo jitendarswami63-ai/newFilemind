@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { validatePublicShareToken } from '@/lib/sharing/share-service'
+import { extractTrustedClientIp } from '@/lib/security/rate-limit'
 
 export const dynamic = 'force-dynamic'
 
@@ -10,8 +11,7 @@ interface RouteContext {
 export async function GET(request: NextRequest, context: RouteContext) {
   try {
     const { token } = await context.params
-    const forwardedFor = request.headers.get('x-forwarded-for') || '127.0.0.1'
-    const clientIp = forwardedFor.split(',')[0].trim()
+    const clientIp = extractTrustedClientIp(request)
 
     const validation = await validatePublicShareToken(token, clientIp)
 
@@ -19,7 +19,7 @@ export async function GET(request: NextRequest, context: RouteContext) {
       if (validation.reason === 'RATE_LIMITED') {
         return NextResponse.json(
           { error: 'Too many requests. Please try again in a few minutes.', reason: 'RATE_LIMITED' },
-          { status: 429 }
+          { status: 429, headers: { 'Retry-After': '300' } }
         )
       }
       if (validation.reason === 'REVOKED') {

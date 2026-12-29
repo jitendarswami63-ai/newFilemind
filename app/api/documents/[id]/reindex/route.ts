@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse, after } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
+import { getUserByokKey } from '@/lib/security/byok-store'
 import { indexDocument } from '@/lib/ai/index-document'
 import {
   DEFAULT_VERCEL_INDEXING_WALL_TIME_MS,
@@ -12,6 +13,7 @@ import { isSameOrigin } from '@/lib/validation/origin'
 import { verifyVaultAccess } from '@/lib/auth/vault-mfa'
 import { getServerUserEntitlements } from '@/lib/subscription/plan-server'
 import { reconcileUserAiQuota, reserveUserAiQuota } from '@/lib/ai/telemetry/quota'
+import { invalidateUserSearchCache } from '@/lib/search/search-cache'
 
 export const dynamic = 'force-dynamic'
 export const maxDuration = 60
@@ -108,10 +110,7 @@ export async function POST(
       .eq('user_id', user.id)
   }
 
-  const byokApiKey =
-    typeof user.app_metadata?.byok_gemini_key === 'string' && user.app_metadata.byok_gemini_key.trim()
-      ? user.app_metadata.byok_gemini_key.trim()
-      : undefined
+  const byokApiKey = await getUserByokKey(user.id)
   const isStrictFreeByok = !entitlements.isPaidPlan && Boolean(byokApiKey)
 
   const reservation = await reserveUserAiQuota({
@@ -201,6 +200,7 @@ export async function POST(
     }
   })
 
+  invalidateUserSearchCache(user.id)
   return NextResponse.json({
     success: true,
     message: 'Document reindexing scheduled successfully',

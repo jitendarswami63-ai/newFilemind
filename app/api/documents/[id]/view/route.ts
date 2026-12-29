@@ -84,7 +84,7 @@ export async function HEAD(
   const { id: documentId } = await params
   const supabase = await createClient()
 
-  const auth = await verifyVaultAccess(supabase)
+  const auth = await verifyVaultAccess(supabase, undefined, { fastClaims: true })
   if (!auth.authorized || !auth.user) {
     return new Response(null, { status: auth.status })
   }
@@ -92,7 +92,7 @@ export async function HEAD(
   const supabaseAdmin = getServiceRoleClient()
   const { data: doc, error: fetchError } = await supabaseAdmin
     .from('documents')
-    .select('id, user_id, is_locked')
+    .select('id, user_id, mime_type, is_locked')
     .eq('id', documentId)
     .eq('user_id', auth.user.id)
     .single()
@@ -111,7 +111,7 @@ export async function HEAD(
   return new Response(null, {
     status: 200,
     headers: {
-      'Content-Type': 'application/pdf',
+      'Content-Type': (doc as { mime_type?: string }).mime_type || 'application/octet-stream',
       'Accept-Ranges': 'bytes',
       'X-Frame-Options': 'SAMEORIGIN',
     },
@@ -125,7 +125,7 @@ export async function GET(
   const { id: documentId } = await params
   const supabase = await createClient()
 
-  const auth = await verifyVaultAccess(supabase)
+  const auth = await verifyVaultAccess(supabase, undefined, { fastClaims: true })
   if (!auth.authorized || !auth.user) {
     return NextResponse.json(
       { error: auth.error, code: auth.code, mfaRequired: auth.code === 'MFA_REQUIRED' },
@@ -194,10 +194,27 @@ export async function GET(
   }
 
   if (fetchError || !doc) {
+    if (fetchError && fetchError.code !== 'PGRST116') {
+      console.error('[View API] Failed to verify document lock status:', fetchError)
+      return NextResponse.json(
+        { error: 'Unable to verify document authorization state.', code: 'LOCK_STATUS_UNAVAILABLE' },
+        { status: 503 }
+      )
+    }
     return NextResponse.json({ error: 'Document not found' }, { status: 404 })
   }
 
-  if (doc.is_locked) {
+  if (typeof doc.is_locked !== 'boolean') {
+    return NextResponse.json(
+      { error: 'Unable to verify document authorization state.', code: 'LOCK_STATUS_UNAVAILABLE' },
+      { status: 503 }
+    )
+  }
+
+  const isEncryptedObject =
+    typeof doc.storage_path === 'string' && doc.storage_path.toLowerCase().endsWith('.enc')
+
+  if (doc.is_locked || isEncryptedObject) {
     const isLeaseActive = await hasActiveBiometricLease(user.id, documentId)
     if (!isLeaseActive) {
       return NextResponse.json(
@@ -249,6 +266,30 @@ export async function GET(
       'private, no-cache, no-store, must-revalidate',
       request.headers.get('range')
     )
+  }
+
+  const rawMime = ((doc as { mime_type?: string }).mime_type || '').toLowerCase()
+  const isStreamableMedia = rawMime.startsWith('video/') || rawMime.startsWith('audio/')
+
+  // Redirect unlocked video/audio directly to a short-lived signed storage URL so browsers
+  // get native HTTP Range (206 Partial Content) streaming without buffering 20MB+ in Node RAM.
+  if (isStreamableMedia) {
+    try {
+      const signedUrl = await storageService.getSignedDownloadUrl(
+        doc.storage_path,
+        300,
+        undefined,
+        (doc.storage_provider as StorageProvider) || undefined
+      )
+      return NextResponse.redirect(signedUrl, {
+        status: 307,
+        headers: {
+          'Cache-Control': 'private, no-store',
+        },
+      })
+    } catch {
+      // Fall through to buffered streaming fallback below
+    }
   }
 
   let plaintextBuffer: Buffer

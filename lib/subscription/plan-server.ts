@@ -10,6 +10,10 @@ import {
   PlanUserMetadataContainer,
 } from './plans'
 import { getLivePlanConfigs } from './dynamic-plans'
+import {
+  hasDuplicateSubscriptionPayment,
+  hasDuplicateStoragePackPurchase,
+} from '@/lib/payments/verify-payment-core'
 
 export function getSubscriptionAdminClient() {
   const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL
@@ -35,6 +39,33 @@ const TIER_RANK: Record<PlanTier, number> = {
 
 function highestTier(a: PlanTier, b: PlanTier): PlanTier {
   return TIER_RANK[a] >= TIER_RANK[b] ? a : b
+}
+
+const ENTITLEMENTS_CACHE_TTL_MS = 20_000
+const ENTITLEMENTS_CACHE_MAX = 500
+const GLOBAL_ENTITLEMENTS_CACHE_KEY = '__filemindUserEntitlementsCache'
+
+interface EntitlementsCacheEntry {
+  entitlements: UserEntitlements
+  cachedAt: number
+}
+
+function getEntitlementsCache(): Map<string, EntitlementsCacheEntry> {
+  const g = globalThis as unknown as Record<string, Map<string, EntitlementsCacheEntry> | undefined>
+  if (!g[GLOBAL_ENTITLEMENTS_CACHE_KEY]) {
+    g[GLOBAL_ENTITLEMENTS_CACHE_KEY] = new Map()
+  }
+  return g[GLOBAL_ENTITLEMENTS_CACHE_KEY]!
+}
+
+export function invalidateUserEntitlementsCache(userId?: string | null): void {
+  const cache = getEntitlementsCache()
+  if (!userId) {
+    cache.clear()
+    return
+  }
+  cache.delete(`${userId}:true`)
+  cache.delete(`${userId}:false`)
 }
 
 export async function isServerUserPro(
@@ -132,34 +163,71 @@ export async function getServerUserEntitlements(
   _ignoredUserMetadata?: Record<string, unknown> | null,
   includeStorage: boolean = true
 ): Promise<UserEntitlements> {
+  const cacheKey = `${userId}:${includeStorage}`
+  const cache = getEntitlementsCache()
+  const cached = cache.get(cacheKey)
+  if (cached && Date.now() - cached.cachedAt < ENTITLEMENTS_CACHE_TTL_MS) {
+    cache.delete(cacheKey)
+    cache.set(cacheKey, cached)
+    return cached.entitlements
+  }
+
   let totalUsedBytes = 0
   let effectiveAppMeta: Record<string, unknown> = {}
+  const monthlyKey = new Date().toISOString().slice(0, 7)
+
+  const admin = getSubscriptionAdminClient()
+
+  const [
+    freshUserRes,
+    grantRes,
+    subRes,
+    storageRes,
+    liveConfigs,
+    userOverrideRes,
+    monCounterRes,
+  ] = await Promise.all([
+    admin.auth.admin.getUserById(userId).catch(() => ({ data: { user: null }, error: null })),
+    admin
+      .from('admin_subscription_grants')
+      .select('tier, expires_at, status, starts_at')
+      .eq('user_id', userId)
+      .eq('status', 'active')
+      .order('created_at', { ascending: false })
+      .limit(1)
+      .maybeSingle()
+      .then((r) => r, () => ({ data: null, error: null })),
+    admin
+      .from('user_subscriptions')
+      .select('tier, additional_storage_bytes, activated_at, expires_at, ai_usage_month, ai_usage_count')
+      .eq('user_id', userId)
+      .maybeSingle()
+      .then((r) => r, () => ({ data: null, error: null })),
+    includeStorage
+      ? admin
+          .from('documents')
+          .select('file_size')
+          .eq('user_id', userId)
+          .then((r) => r, () => ({ data: null, error: null }))
+      : Promise.resolve({ data: null, error: null }),
+    getLivePlanConfigs().catch(() => null),
+    admin
+      .from('ai_user_limits')
+      .select('monthly_request_limit')
+      .eq('user_id', userId)
+      .maybeSingle()
+      .then((r) => r, () => ({ data: null, error: null })),
+    admin
+      .from('ai_usage_period_counters')
+      .select('confirmed_requests')
+      .eq('user_id', userId)
+      .eq('period_type', 'monthly')
+      .eq('period_key', monthlyKey)
+      .maybeSingle()
+      .then((r) => r, () => ({ data: null, error: null })),
+  ])
 
   try {
-    const admin = getSubscriptionAdminClient()
-
-    const [freshUserRes, grantRes, subRes, storageRes] = await Promise.all([
-      admin.auth.admin.getUserById(userId),
-      admin
-        .from('admin_subscription_grants')
-        .select('tier, expires_at, status, starts_at')
-        .eq('user_id', userId)
-        .eq('status', 'active')
-        .order('created_at', { ascending: false })
-        .limit(1)
-        .maybeSingle()
-        .then((r) => r, () => ({ data: null, error: null })),
-      admin
-        .from('user_subscriptions')
-        .select('tier, additional_storage_bytes, activated_at, expires_at, ai_usage_month, ai_usage_count')
-        .eq('user_id', userId)
-        .maybeSingle()
-        .then((r) => r, () => ({ data: null, error: null })),
-      includeStorage
-        ? admin.from('documents').select('file_size').eq('user_id', userId)
-        : Promise.resolve({ data: null, error: null }),
-    ])
-
     if (freshUserRes.data?.user?.app_metadata) {
       effectiveAppMeta = { ...freshUserRes.data.user.app_metadata }
     }
@@ -246,30 +314,15 @@ export async function getServerUserEntitlements(
     console.error('[getServerUserEntitlements] Error resolving entitlements:', err)
   }
 
-  const liveConfigs = await getLivePlanConfigs().catch(() => null)
-  const entitlements = calculateUserEntitlements(
+  let entitlements = calculateUserEntitlements(
     { id: userId, app_metadata: effectiveAppMeta },
     totalUsedBytes,
     liveConfigs?.plans || PLAN_CONFIGS
   )
 
   try {
-    const admin = getSubscriptionAdminClient()
-    const monthlyKey = new Date().toISOString().slice(0, 7)
-    const [{ data: userOverride }, { data: monCounter }] = await Promise.all([
-      admin
-        .from('ai_user_limits')
-        .select('monthly_request_limit')
-        .eq('user_id', userId)
-        .maybeSingle(),
-      admin
-        .from('ai_usage_period_counters')
-        .select('confirmed_requests')
-        .eq('user_id', userId)
-        .eq('period_type', 'monthly')
-        .eq('period_key', monthlyKey)
-        .maybeSingle(),
-    ])
+    const userOverride = userOverrideRes?.data as { monthly_request_limit?: number | null } | null
+    const monCounter = monCounterRes?.data as { confirmed_requests?: number | null } | null
 
     const effectiveAllowance =
       userOverride?.monthly_request_limit != null
@@ -281,7 +334,7 @@ export async function getServerUserEntitlements(
         : entitlements.usedAiCount
 
     if (effectiveAllowance !== entitlements.monthlyAiAllowance || effectiveUsed !== entitlements.usedAiCount) {
-      return {
+      entitlements = {
         ...entitlements,
         monthlyAiAllowance: effectiveAllowance,
         usedAiCount: effectiveUsed,
@@ -289,6 +342,12 @@ export async function getServerUserEntitlements(
       }
     }
   } catch {}
+
+  if (cache.size >= ENTITLEMENTS_CACHE_MAX && !cache.has(cacheKey)) {
+    const oldest = cache.keys().next().value
+    if (oldest) cache.delete(oldest)
+  }
+  cache.set(cacheKey, { entitlements, cachedAt: Date.now() })
 
   return entitlements
 }
@@ -357,28 +416,34 @@ export async function promoteUserPlan(
       ? [...(currentAppMeta.billing_history as Array<Record<string, unknown>>)]
       : []
 
-    if (metadataExtra.razorpay_payment_id) {
-      const isDuplicate = billingHistory.some(
-        (b) => b.paymentId === metadataExtra.razorpay_payment_id || (metadataExtra.razorpay_order_id && b.orderId === metadataExtra.razorpay_order_id)
+    if (
+      hasDuplicateSubscriptionPayment(
+        billingHistory,
+        metadataExtra.razorpay_payment_id,
+        metadataExtra.razorpay_order_id
       )
-      if (!isDuplicate) {
-        billingHistory.unshift({
-          id: `tx_${Date.now()}`,
-          type: 'subscription',
-          planTier: tier,
-          planName: activePlan.name,
-          amountINR: metadataExtra.amount_paid_inr || activePlan.priceINR,
-          date: now.toISOString(),
-          orderId: metadataExtra.razorpay_order_id,
-          paymentId: metadataExtra.razorpay_payment_id,
-          status: metadataExtra.transaction_status || 'paid',
-          customerName: metadataExtra.customer_name || currentUserMeta.full_name || 'FileMind User',
-          customerEmail: metadataExtra.customer_email || userData.user.email || '',
-          customerPhone: metadataExtra.customer_phone || userData.user.phone || currentUserMeta.phone || '',
-        })
-      }
+    ) {
+      return true
     }
 
+    if (metadataExtra.razorpay_payment_id) {
+      billingHistory.unshift({
+        id: `tx_${Date.now()}`,
+        type: 'subscription',
+        planTier: tier,
+        planName: activePlan.name,
+        amountINR: metadataExtra.amount_paid_inr || activePlan.priceINR,
+        date: now.toISOString(),
+        orderId: metadataExtra.razorpay_order_id,
+        paymentId: metadataExtra.razorpay_payment_id,
+        status: metadataExtra.transaction_status || 'paid',
+        customerName: metadataExtra.customer_name || currentUserMeta.full_name || 'FileMind User',
+        customerEmail: metadataExtra.customer_email || userData.user.email || '',
+        customerPhone: metadataExtra.customer_phone || userData.user.phone || currentUserMeta.phone || '',
+      })
+    }
+
+    const { skip_ledger_upsert: skipLedgerUpsert, ...cleanMetadataExtra } = metadataExtra
     const updatedAppMeta: Record<string, unknown> = {
       ...currentAppMeta,
       tier,
@@ -391,7 +456,7 @@ export async function promoteUserPlan(
       plan_activated_at: now.toISOString(),
       plan_renewal_date: renewalDate,
       billing_history: billingHistory.slice(0, 50),
-      ...metadataExtra,
+      ...cleanMetadataExtra,
     }
 
     // Strip any legacy client-writable entitlement keys from user_metadata
@@ -427,7 +492,7 @@ export async function promoteUserPlan(
         },
         { onConflict: 'user_id' }
       )
-      if (metadataExtra.razorpay_payment_id) {
+      if (!skipLedgerUpsert && metadataExtra.razorpay_payment_id) {
         await admin.from('verified_payments').upsert(
           {
             user_id: userId,
@@ -444,6 +509,7 @@ export async function promoteUserPlan(
       }
     } catch {}
 
+    invalidateUserEntitlementsCache(userId)
     return true
   } catch (error) {
     console.error('[promoteUserPlan] Unexpected error:', error)
@@ -518,6 +584,7 @@ export async function downgradeUserToFree(userId: string): Promise<boolean> {
       )
     } catch {}
 
+    invalidateUserEntitlementsCache(userId)
     return true
   } catch (error) {
     console.error('[downgradeUserToFree] Unexpected error:', error)
@@ -554,18 +621,22 @@ export async function addStoragePackToUser(
       ? [...(currentAppMeta.billing_history as Array<Record<string, unknown>>)]
       : []
 
-    const isDuplicate = billingHistory.some(
-      (b) => b.paymentId === metadataExtra.razorpay_payment_id || (metadataExtra.razorpay_order_id && b.orderId === metadataExtra.razorpay_order_id)
-    )
+    const purchasedPacks = Array.isArray(currentAppMeta.purchased_storage_packs)
+      ? [...(currentAppMeta.purchased_storage_packs as Array<Record<string, unknown>>)]
+      : []
 
-    if (isDuplicate) {
+    if (
+      hasDuplicateStoragePackPurchase(
+        billingHistory,
+        purchasedPacks,
+        metadataExtra.razorpay_payment_id,
+        metadataExtra.razorpay_order_id
+      )
+    ) {
       return true
     }
 
     const newAdditional = currentAdditional + pack.storageBytes
-    const purchasedPacks = Array.isArray(currentAppMeta.purchased_storage_packs)
-      ? [...(currentAppMeta.purchased_storage_packs as Array<Record<string, unknown>>)]
-      : []
 
     const now = new Date().toISOString()
     purchasedPacks.push({
@@ -593,12 +664,13 @@ export async function addStoragePackToUser(
       customerPhone: metadataExtra.customer_phone || userData.user.phone || currentUserMeta.phone || '',
     })
 
+    const { skip_ledger_upsert: skipLedgerUpsert, ...cleanMetadataExtra } = metadataExtra
     const updatedAppMeta = {
       ...currentAppMeta,
       additional_storage_bytes: newAdditional,
       purchased_storage_packs: purchasedPacks,
       billing_history: billingHistory.slice(0, 50),
-      ...metadataExtra,
+      ...cleanMetadataExtra,
     }
 
     const { error: updateError } = await admin.auth.admin.updateUserById(userId, {
@@ -620,7 +692,7 @@ export async function addStoragePackToUser(
         },
         { onConflict: 'user_id' }
       )
-      if (metadataExtra.razorpay_payment_id) {
+      if (!skipLedgerUpsert && metadataExtra.razorpay_payment_id) {
         await admin.from('verified_payments').upsert(
           {
             user_id: userId,
@@ -637,6 +709,7 @@ export async function addStoragePackToUser(
       }
     } catch {}
 
+    invalidateUserEntitlementsCache(userId)
     return true
   } catch (error) {
     console.error('[addStoragePackToUser] Unexpected error:', error)

@@ -1,9 +1,11 @@
 export type AiUsageTimeRange =
   | '1h'
+  | 'today'
   | '24h'
   | '7d'
   | '30d'
   | 'this_month'
+  | 'all_time'
   | 'custom'
 
 export interface ResolvedDateWindow {
@@ -130,7 +132,16 @@ export function resolveUsageDateWindow(
   toInput?: string | null,
   now: Date = new Date()
 ): ResolvedDateWindow {
-  const validRanges: AiUsageTimeRange[] = ['1h', '24h', '7d', '30d', 'this_month', 'custom']
+  const validRanges: AiUsageTimeRange[] = [
+    '1h',
+    'today',
+    '24h',
+    '7d',
+    '30d',
+    'this_month',
+    'all_time',
+    'custom',
+  ]
   const range: AiUsageTimeRange = validRanges.includes(rangeInput as AiUsageTimeRange)
     ? (rangeInput as AiUsageTimeRange)
     : '24h'
@@ -140,6 +151,8 @@ export function resolveUsageDateWindow(
 
   if (range === '1h') {
     startMs = endMs - 3600_000
+  } else if (range === 'today') {
+    startMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 0, 0, 0, 0)
   } else if (range === '24h') {
     startMs = endMs - 24 * 3600_000
   } else if (range === '7d') {
@@ -149,6 +162,8 @@ export function resolveUsageDateWindow(
   } else if (range === 'this_month') {
     const startOfMonth = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1, 0, 0, 0, 0))
     startMs = startOfMonth.getTime()
+  } else if (range === 'all_time') {
+    startMs = Date.UTC(2024, 0, 1, 0, 0, 0, 0)
   } else if (range === 'custom') {
     const parsedFrom = fromInput ? Date.parse(fromInput) : NaN
     const parsedTo = toInput ? Date.parse(toInput.length === 10 ? `${toInput}T23:59:59.999Z` : toInput) : NaN
@@ -177,7 +192,7 @@ export function resolveUsageDateWindow(
     endIso,
     startDate: startIso.slice(0, 10),
     endDate: endIso.slice(0, 10),
-    useHourlyBuckets: range === '1h' || range === '24h',
+    useHourlyBuckets: range === '1h' || range === 'today' || range === '24h',
   }
 }
 

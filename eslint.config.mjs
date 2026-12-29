@@ -16,6 +16,7 @@ const eslintConfig = defineConfig([
     "presentation/**",
     "presentation_assets/**",
     "scripts/**",
+    "public/pdf.worker.min.mjs",
   ]),
 ]);
 

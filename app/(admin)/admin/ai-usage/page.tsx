@@ -5,6 +5,7 @@ import {
   getAdminAiUsageUsers,
   getAiUsageDashboardSnapshot,
 } from '@/lib/admin/ai-usage-data'
+import { getAiCommandCenterSnapshot } from '@/lib/admin/ai-command-center-data'
 import { AiUsageDashboard } from '@/components/admin/ai-usage/AiUsageDashboard'
 
 export const dynamic = 'force-dynamic'
@@ -16,14 +17,16 @@ export default async function AdminAiUsagePage() {
     redirect('/dashboard')
   }
 
-  const [initialSnapshot, initialUsers] = await Promise.all([
+  const [initialSnapshot, initialUsers, initialCommandCenter] = await Promise.all([
     getAiUsageDashboardSnapshot({ range: '24h' }),
     getAdminAiUsageUsers({ range: '30d', page: 1, limit: 25 }),
+    getAiCommandCenterSnapshot({ range: '30d' }),
   ])
 
   return (
     <AiUsageDashboard
       initialSnapshot={initialSnapshot}
+      initialCommandCenter={initialCommandCenter}
       initialUsers={{
         users: initialUsers.users,
         total: initialUsers.total,

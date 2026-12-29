@@ -3,6 +3,7 @@ import { createClient } from '@/lib/supabase/server'
 import { isSameOrigin } from '@/lib/validation/origin'
 import { verifyVaultAccess } from '@/lib/auth/vault-mfa'
 import { hasActiveBiometricLease, revokeBiometricLease } from '@/lib/auth/webauthn'
+import { invalidateUserSearchCache } from '@/lib/search/search-cache'
 import { storageService, StorageProvider } from '@/lib/storage/storage-service'
 
 export const dynamic = 'force-dynamic'
@@ -152,21 +153,35 @@ export async function DELETE(
     }
   }
 
-  if (doc.storage_path) {
-    await storageService.deleteFile(doc.storage_path, (doc.storage_provider as StorageProvider) || undefined)
-  }
-
-  const { error: deleteError } = await supabase
+  // Delete DB row FIRST (scoped strictly to id + authenticated user.id) using service role
+  // so ON DELETE SET NULL cascades on admin-only tables (e.g. ai_usage_events) cannot fail
+  // under user RLS and leave orphaned rows after deleting storage.
+  const { getServiceRoleClient } = await import('@/lib/auth/webauthn')
+  const adminClient = getServiceRoleClient()
+  const { error: deleteError } = await adminClient
     .from('documents')
     .delete()
     .eq('id', id)
     .eq('user_id', user.id)
 
   if (deleteError) {
-    return NextResponse.json({ error: 'Failed to delete document' }, { status: 500 })
+    console.error(`[DocumentDelete] Failed to delete doc ${id}:`, deleteError)
+    return NextResponse.json(
+      { error: deleteError.message || 'Failed to delete document' },
+      { status: 500 }
+    )
+  }
+
+  if (doc.storage_path) {
+    try {
+      await storageService.deleteFile(doc.storage_path, (doc.storage_provider as StorageProvider) || undefined)
+    } catch (storageErr) {
+      console.warn(`[DocumentDelete] DB row deleted for ${id}, but storage cleanup warned:`, storageErr)
+    }
   }
 
   await revokeBiometricLease(user.id, id)
+  invalidateUserSearchCache(user.id)
 
   return NextResponse.json({ success: true })
 }

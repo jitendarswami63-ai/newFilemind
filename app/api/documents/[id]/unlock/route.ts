@@ -5,6 +5,8 @@ import { verifyVaultAccess } from '@/lib/auth/vault-mfa'
 import { envelopeDecryptDocument } from '@/lib/crypto/document-encryption'
 import { getServiceRoleClient, hasActiveBiometricLease } from '@/lib/auth/webauthn'
 import { storageService, StorageProvider } from '@/lib/storage/storage-service'
+import { invalidateUserSearchCache } from '@/lib/search/search-cache'
+import { detectFileFormat } from '@/lib/files/file-types'
 
 export const dynamic = 'force-dynamic'
 
@@ -40,7 +42,7 @@ export async function POST(
 
   let { data: doc, error: fetchError } = await supabaseAdmin
     .from('documents')
-    .select('id, user_id, filename, storage_path, storage_provider, is_locked, encrypted_dek, dek_iv, dek_tag, file_iv, file_tag, key_version')
+    .select('id, user_id, filename, mime_type, storage_path, storage_provider, is_locked, encrypted_dek, dek_iv, dek_tag, file_iv, file_tag, key_version')
     .eq('id', documentId)
     .eq('user_id', user.id)
     .single()
@@ -48,7 +50,7 @@ export async function POST(
   if (fetchError && (fetchError.code === '42703' || fetchError.message?.includes('storage_provider'))) {
     const fallback = await supabaseAdmin
       .from('documents')
-      .select('id, user_id, filename, storage_path, is_locked, encrypted_dek, dek_iv, dek_tag, file_iv, file_tag, key_version')
+      .select('id, user_id, filename, mime_type, storage_path, is_locked, encrypted_dek, dek_iv, dek_tag, file_iv, file_tag, key_version')
       .eq('id', documentId)
       .eq('user_id', user.id)
       .single()
@@ -67,12 +69,14 @@ export async function POST(
   }
 
   let ciphertextBuffer: Buffer
+  let originalProvider: StorageProvider
   try {
-    const { buffer } = await storageService.downloadBuffer(
+    const downloaded = await storageService.downloadBuffer(
       doc.storage_path,
       (doc.storage_provider as StorageProvider) || undefined
     )
-    ciphertextBuffer = buffer
+    ciphertextBuffer = downloaded.buffer
+    originalProvider = downloaded.provider
   } catch {
     return NextResponse.json({ error: 'Failed to retrieve encrypted document from vault' }, { status: 500 })
   }
@@ -98,20 +102,35 @@ export async function POST(
     ? doc.storage_path.slice(0, -4)
     : `${doc.storage_path}.pdf`
 
+  const restoredMimeType =
+    (doc as { mime_type?: string | null }).mime_type?.trim() ||
+    detectFileFormat(doc.filename).mimeType ||
+    'application/octet-stream'
+
   try {
     await storageService.uploadBuffer(
       plaintextStoragePath,
       plaintextBuffer,
-      'application/pdf'
+      restoredMimeType,
+      originalProvider,
+      { ifNoneMatch: '*' }
     )
   } catch (uploadErr) {
+    const msg = uploadErr instanceof Error ? uploadErr.message : String(uploadErr)
+    const isPreconditionConflict =
+      /PreconditionFailed|412|already exists|duplicate/i.test(msg)
     return NextResponse.json(
-      { error: `Failed to restore plaintext document: ${uploadErr instanceof Error ? uploadErr.message : String(uploadErr)}` },
-      { status: 500 }
+      {
+        error: isPreconditionConflict
+          ? 'An unlock operation is already in progress for this document.'
+          : `Failed to restore plaintext document: ${msg}`,
+      },
+      { status: isPreconditionConflict ? 409 : 500 }
     )
   }
 
-  const { error: updateError } = await supabaseAdmin
+  // Atomic CAS update: transition only if the document is still locked at the exact expected storage_path.
+  const { data: updatedRow, error: updateError } = await supabaseAdmin
     .from('documents')
     .update({
       is_locked: false,
@@ -125,12 +144,26 @@ export async function POST(
     })
     .eq('id', documentId)
     .eq('user_id', user.id)
+    .eq('is_locked', true)
+    .eq('storage_path', doc.storage_path)
+    .select('id')
+    .maybeSingle()
 
   if (updateError) {
+    await storageService.deleteFile(plaintextStoragePath, originalProvider)
     return NextResponse.json({ error: 'Failed to update document status' }, { status: 500 })
   }
 
-  await storageService.deleteFile(doc.storage_path, (doc.storage_provider as StorageProvider) || undefined)
+  if (!updatedRow) {
+    await storageService.deleteFile(plaintextStoragePath, originalProvider)
+    return NextResponse.json(
+      { error: 'Document state changed concurrently. Please refresh and try again.' },
+      { status: 409 }
+    )
+  }
+
+  await storageService.deleteFile(doc.storage_path, originalProvider)
+  invalidateUserSearchCache(user.id)
 
   return NextResponse.json({
     success: true,

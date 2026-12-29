@@ -10,17 +10,64 @@ export interface EncryptedDocumentEnvelope {
   keyVersion: number
 }
 
+const MIN_MASTER_SECRET_LENGTH = 32
+
+function normalizeValidatedSecret(raw: string | undefined, envName: string): string {
+  const trimmed = typeof raw === 'string' ? raw.trim() : ''
+  if (!trimmed) {
+    throw new Error(
+      `${envName} is not configured. Refusing to fall back to SUPABASE_SERVICE_ROLE_KEY or a default key.`
+    )
+  }
+  if (trimmed.length < MIN_MASTER_SECRET_LENGTH) {
+    throw new Error(
+      `${envName} must be at least ${MIN_MASTER_SECRET_LENGTH} characters long.`
+    )
+  }
+  return trimmed
+}
+
 function getMasterSecret(): Buffer {
-  const secret = process.env.VAULT_MASTER_KEY_SECRET || process.env.SUPABASE_SERVICE_ROLE_KEY || 'filemind-default-fallback-dev-vault-secret-key-32b'
+  const secret = normalizeValidatedSecret(
+    process.env.VAULT_MASTER_KEY_SECRET,
+    'VAULT_MASTER_KEY_SECRET'
+  )
   return crypto.createHash('sha256').update(secret).digest()
 }
 
-export function deriveUserKek(userId: string, keyVersion: number = 1): Buffer {
-  if (!userId) throw new Error('User ID is required for key derivation')
-  const masterSecret = getMasterSecret()
+function getOptionalLegacyMasterSecret(): Buffer | null {
+  const raw = process.env.VAULT_LEGACY_MASTER_KEY_SECRET
+  if (typeof raw !== 'string' || !raw.trim()) {
+    return null
+  }
+  const secret = normalizeValidatedSecret(raw, 'VAULT_LEGACY_MASTER_KEY_SECRET')
+  return crypto.createHash('sha256').update(secret).digest()
+}
+
+function deriveKekFromMasterSecret(
+  masterSecret: Buffer,
+  userId: string,
+  keyVersion: number
+): Buffer {
+  if (!userId || !userId.trim()) {
+    throw new Error('User ID is required for key derivation')
+  }
+  if (!Number.isSafeInteger(keyVersion) || keyVersion < 1) {
+    throw new Error('Key version must be a positive safe integer')
+  }
   const info = Buffer.from(`filemind:vault:kek:v${keyVersion}`, 'utf8')
   const salt = Buffer.from(userId, 'utf8')
   return Buffer.from(crypto.hkdfSync('sha256', masterSecret, salt, info, 32))
+}
+
+export function isVaultMasterKeyConfigured(): boolean {
+  const raw = process.env.VAULT_MASTER_KEY_SECRET
+  return typeof raw === 'string' && raw.trim().length >= MIN_MASTER_SECRET_LENGTH
+}
+
+export function deriveUserKek(userId: string, keyVersion: number = 1): Buffer {
+  const masterSecret = getMasterSecret()
+  return deriveKekFromMasterSecret(masterSecret, userId, keyVersion)
 }
 
 export function wrapDek(
@@ -141,6 +188,17 @@ export function envelopeDecryptDocument(
   keyVersion: number = 1
 ): Buffer {
   const userKek = deriveUserKek(userId, keyVersion)
-  const dek = unwrapDek(encryptedDekB64, dekIvB64, dekTagB64, userKek, userId, documentId, keyVersion)
+  let dek: Buffer
+  try {
+    dek = unwrapDek(encryptedDekB64, dekIvB64, dekTagB64, userKek, userId, documentId, keyVersion)
+  } catch (primaryErr) {
+    // Explicit decrypt-only migration support: never falls back implicitly to SUPABASE_SERVICE_ROLE_KEY or literals.
+    const legacyMaster = getOptionalLegacyMasterSecret()
+    if (!legacyMaster) {
+      throw primaryErr
+    }
+    const legacyKek = deriveKekFromMasterSecret(legacyMaster, userId, keyVersion)
+    dek = unwrapDek(encryptedDekB64, dekIvB64, dekTagB64, legacyKek, userId, documentId, keyVersion)
+  }
   return decryptDocumentBuffer(ciphertextBuffer, dek, fileIvB64, fileTagB64, userId, documentId, keyVersion)
 }

@@ -138,16 +138,27 @@ export function isNvidiaEmbeddingUnavailableError(err: unknown): boolean {
   if (!err) return false
   if (isNvidiaContentFilterError(err)) return false
   const lower = String(err instanceof Error ? err.message : err).toLowerCase()
+  const errName = err instanceof Error ? err.name.toLowerCase() : ''
   return (
+    errName === 'timeouterror' ||
+    errName === 'aborterror' ||
     lower.includes('degraded function cannot be invoked') ||
     lower.includes('degraded function') ||
     lower.includes('reached its end of life') ||
     lower.includes('not found for account') ||
+    lower.includes('operation was aborted due to timeout') ||
+    lower.includes('timeout') ||
+    lower.includes('etimedout') ||
+    lower.includes('econnreset') ||
+    lower.includes('econnrefused') ||
+    lower.includes('enotfound') ||
+    lower.includes('fetch failed') ||
     lower.includes('(400)') ||
     lower.includes('(401)') ||
     lower.includes('(403)') ||
     lower.includes('(404)') ||
     lower.includes('(410)') ||
+    lower.includes('(500)') ||
     lower.includes('(502)') ||
     lower.includes('(503)') ||
     lower.includes('(504)') ||

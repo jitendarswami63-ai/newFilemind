@@ -3,13 +3,13 @@ import { verifyAuthenticationResponse } from '@simplewebauthn/server'
 import type { AuthenticationResponseJSON } from '@simplewebauthn/server'
 import { createClient } from '@/lib/supabase/server'
 import {
-  getRpConfig,
+  validateRequestOriginConsistency,
+  verifyChallengeToken,
   consumeChallenge,
   getServiceRoleClient,
   createBiometricLease,
-  getAllowedOrigins,
-  getAllowedRPIDs,
 } from '@/lib/auth/webauthn'
+import { enforceRateLimit, rateLimitErrorResponse } from '@/lib/security/rate-limit'
 
 export const dynamic = 'force-dynamic'
 
@@ -22,6 +22,11 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
     }
 
+    const rateLimit = await enforceRateLimit('webauthn_auth', 'user', user.id)
+    if (!rateLimit.allowed) {
+      return rateLimitErrorResponse(rateLimit)
+    }
+
     const body = await request.json()
     const response = (body.response || body.authenticationResponse) as AuthenticationResponseJSON
     const challengeToken = body.challengeToken as string
@@ -31,12 +36,39 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Missing authentication payload or challenge' }, { status: 400 })
     }
 
-    const challengeData = consumeChallenge(challengeToken)
+    const originCheck = validateRequestOriginConsistency(request)
+    if (!originCheck.ok) {
+      return NextResponse.json({ error: originCheck.error || 'Untrusted request origin' }, { status: 403 })
+    }
+
+    const parsedPreview = verifyChallengeToken(challengeToken)
+    if (!parsedPreview || parsedPreview.userId !== user.id || parsedPreview.purpose !== 'authenticate') {
+      return NextResponse.json({ error: 'Challenge expired or invalid. Please retry.' }, { status: 400 })
+    }
+
+    if (parsedPreview.documentId) {
+      if (documentId && documentId !== parsedPreview.documentId) {
+        return NextResponse.json(
+          { error: 'Document ID does not match the issued challenge.' },
+          { status: 400 }
+        )
+      }
+    } else if (documentId) {
+      return NextResponse.json(
+        { error: 'Challenge is not bound to a document ID.' },
+        { status: 400 }
+      )
+    }
+
+    const challengeData = await consumeChallenge(challengeToken, user.id, {
+      expectedPurpose: 'authenticate',
+      expectedDocumentId: parsedPreview.documentId,
+    })
     if (!challengeData || challengeData.userId !== user.id) {
       return NextResponse.json({ error: 'Challenge expired or invalid. Please retry.' }, { status: 400 })
     }
 
-    const targetDocId = documentId || challengeData.documentId
+    const targetDocId = challengeData.documentId
 
     const supabaseAdmin = getServiceRoleClient()
     const { data: credentialRecord, error: credError } = await supabaseAdmin
@@ -50,20 +82,19 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: 'Biometric credential not recognized.' }, { status: 400 })
     }
 
-    const { rpID, origin } = getRpConfig(request)
     const publicKeyBuffer = Buffer.from(credentialRecord.public_key, 'base64url')
 
     const verification = await verifyAuthenticationResponse({
       response,
       expectedChallenge: challengeData.challenge,
-      expectedOrigin: getAllowedOrigins(origin),
-      expectedRPID: getAllowedRPIDs(rpID),
+      expectedOrigin: originCheck.config.allowedOrigins,
+      expectedRPID: originCheck.config.allowedRPIDs,
       credential: {
         id: credentialRecord.credential_id,
         publicKey: publicKeyBuffer,
         counter: Number(credentialRecord.counter || 0),
       },
-      requireUserVerification: false,
+      requireUserVerification: true,
     })
 
     if (!verification.verified || !verification.authenticationInfo) {

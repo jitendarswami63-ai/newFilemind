@@ -3,6 +3,7 @@
 import React, { useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { Search, Sparkles, CornerDownLeft } from 'lucide-react'
+import { markPendingFreshSearch } from '@/lib/search/search-session-store'
 
 const SUGGESTED_QUERIES = [
   'Summarize core topics and conclusions',
@@ -23,6 +24,7 @@ export function WorkspaceSearchBar() {
   const handleSearch = () => {
     const q = query.trim()
     if (!q) return
+    markPendingFreshSearch(q)
     router.push(`/search?q=${encodeURIComponent(q)}`)
   }
 
@@ -53,9 +55,10 @@ export function WorkspaceSearchBar() {
             type="button"
             onClick={handleSearch}
             disabled={!query.trim()}
-            className="px-3.5 py-2 text-xs font-semibold text-[#777064] hover:text-[#292720] hover:bg-[#F8F4EA] rounded-xl transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed hidden sm:inline-flex items-center gap-1.5"
-            title="Keyword & hybrid search"
+            className="px-3.5 py-2 text-xs font-semibold text-[#292720] bg-[#FAF5EC] hover:bg-[#F3E9D6] border border-[#E5DED1] rounded-xl transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-1.5"
+            title="Keyword & semantic document retrieval"
           >
+            <Search className="h-3.5 w-3.5 text-[#9C7D47]" />
             <span>Search</span>
           </button>
 
@@ -64,6 +67,7 @@ export function WorkspaceSearchBar() {
             onClick={() => handleAsk()}
             disabled={!query.trim()}
             className="px-4 py-2 text-xs font-semibold rounded-xl bg-[#9C7D47] hover:bg-[#856837] text-[#FFFCF5] shadow-xs transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-1.5 flex-shrink-0"
+            title="AI answers grounded in your documents with citations"
           >
             <Sparkles className="h-3.5 w-3.5" />
             <span>Ask AI</span>
@@ -72,21 +76,27 @@ export function WorkspaceSearchBar() {
         </div>
       </div>
 
-      <div className="flex items-center gap-2 flex-wrap">
-        <span className="text-[11px] font-semibold text-[#777064] flex items-center gap-1">
-          <Sparkles className="h-3 w-3 text-[#9C7D47]" />
-          <span>Try:</span>
-        </span>
-        {SUGGESTED_QUERIES.map((sq, i) => (
-          <button
-            key={i}
-            type="button"
-            onClick={() => handleAsk(sq)}
-            className="text-[11px] text-[#777064] bg-[#FFFCF5] border border-[#E5DED1] hover:border-[#C5A878] hover:text-[#9C7D47] hover:bg-[#FAF5EC] px-3 py-1 rounded-full transition-all cursor-pointer shadow-2xs"
-          >
-            {sq}
-          </button>
-        ))}
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          <span className="text-[11px] font-semibold text-[#777064] flex items-center gap-1">
+            <Sparkles className="h-3 w-3 text-[#9C7D47]" />
+            <span>Try:</span>
+          </span>
+          {SUGGESTED_QUERIES.map((sq, i) => (
+            <button
+              key={i}
+              type="button"
+              onClick={() => handleAsk(sq)}
+              className="text-[11px] text-[#777064] bg-[#FFFCF5] border border-[#E5DED1] hover:border-[#C5A878] hover:text-[#9C7D47] hover:bg-[#FAF5EC] px-3 py-1 rounded-full transition-all cursor-pointer shadow-2xs"
+            >
+              {sq}
+            </button>
+          ))}
+        </div>
+        <p className="text-[10px] text-[#777064] hidden lg:block">
+          <strong className="text-[#292720]">Search</strong> retrieves matching docs •{' '}
+          <strong className="text-[#292720]">Ask AI</strong> answers with citations
+        </p>
       </div>
     </div>
   )

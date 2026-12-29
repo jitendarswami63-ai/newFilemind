@@ -209,6 +209,23 @@ export function FileViewer(props: FileViewerProps) {
 function ImageViewer({ documentId, filename }: { documentId: string; filename: string }) {
   const [zoom, setZoom] = useState(1)
   const [rotation, setRotation] = useState(0)
+  const [retryCount, setRetryCount] = useState(0)
+  const [loadFailed, setLoadFailed] = useState(false)
+
+  const imgSrc =
+    retryCount > 0
+      ? `/api/documents/${documentId}/view?retry=${retryCount}`
+      : `/api/documents/${documentId}/view`
+
+  const handleImageError = () => {
+    if (retryCount < 2) {
+      setTimeout(() => {
+        setRetryCount((c) => c + 1)
+      }, 600 * (retryCount + 1))
+    } else {
+      setLoadFailed(true)
+    }
+  }
 
   return (
     <div className="flex flex-col items-center w-full max-w-4xl space-y-4">
@@ -251,16 +268,39 @@ function ImageViewer({ documentId, filename }: { documentId: string; filename: s
 
       {/* Image Canvas */}
       <div className="w-full max-h-[70vh] overflow-auto flex items-center justify-center p-4 bg-[#F3EFE5] rounded-2xl border border-[#E5DED1]">
-        {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img
-          src={`/api/documents/${documentId}/view`}
-          alt={filename}
-          style={{
-            transform: `scale(${zoom}) rotate(${rotation}deg)`,
-            transition: 'transform 0.15s ease-out',
-          }}
-          className="max-h-[60vh] max-w-full object-contain rounded-lg shadow-sm"
-        />
+        {loadFailed ? (
+          <div className="flex flex-col items-center justify-center py-10 px-6 text-center space-y-3">
+            <p className="text-sm font-semibold text-[#292720]">
+              Unable to load preview for {filename}
+            </p>
+            <p className="text-xs text-[#777064]">
+              The secure vault request timed out or failed temporarily.
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setLoadFailed(false)
+                setRetryCount((c) => c + 1)
+              }}
+              className="px-4 py-2 rounded-xl bg-[#9C7D47] hover:bg-[#856837] text-white text-xs font-semibold cursor-pointer"
+            >
+              Retry Preview
+            </button>
+          </div>
+        ) : (
+          /* eslint-disable-next-line @next/next/no-img-element */
+          <img
+            src={imgSrc}
+            alt={filename}
+            onLoad={() => setLoadFailed(false)}
+            onError={handleImageError}
+            style={{
+              transform: `scale(${zoom}) rotate(${rotation}deg)`,
+              transition: 'transform 0.15s ease-out',
+            }}
+            className="max-h-[60vh] max-w-full object-contain rounded-lg shadow-sm"
+          />
+        )}
       </div>
     </div>
   )
@@ -364,11 +404,41 @@ function AudioPlayer({ documentId, filename }: { documentId: string; filename: s
 /* 3. Video Player                                                           */
 /* ========================================================================= */
 function VideoPlayer({ documentId, filename }: { documentId: string; filename: string }) {
+  const [videoError, setVideoError] = useState(false)
+
+  if (videoError) {
+    return (
+      <div className="w-full max-w-2xl p-8 bg-[#FFFCF5] rounded-3xl border border-[#E5DED1] text-center space-y-3">
+        <p className="text-sm font-semibold text-[#292720]">Unable to play video preview</p>
+        <p className="text-xs text-[#777064]">
+          The browser could not stream or decode <span className="font-medium">{filename}</span>. You can retry or download the original file.
+        </p>
+        <div className="flex items-center justify-center gap-2 pt-1">
+          <button
+            type="button"
+            onClick={() => setVideoError(false)}
+            className="px-4 py-1.5 rounded-xl bg-[#FAF5EC] hover:bg-[#F3E9D6] border border-[#E5DED1] text-xs font-semibold text-[#9C7D47] cursor-pointer"
+          >
+            Retry Playback
+          </button>
+          <a
+            href={`/api/documents/${documentId}/download`}
+            className="px-4 py-1.5 rounded-xl bg-[#9C7D47] hover:bg-[#856837] text-xs font-semibold text-[#FFFCF5]"
+          >
+            Download Video
+          </a>
+        </div>
+      </div>
+    )
+  }
+
   return (
     <div className="w-full max-w-4xl bg-black rounded-3xl overflow-hidden shadow-md border border-[#E5DED1]">
       <video
         controls
+        playsInline
         src={`/api/documents/${documentId}/view`}
+        onError={() => setVideoError(true)}
         className="w-full max-h-[70vh] object-contain"
         preload="metadata"
       >

@@ -66,22 +66,11 @@ export function Sidebar({ user }: { user: { email?: string; app_metadata?: Recor
           </div>
           {!isCollapsed && (
             <div className="flex flex-col min-w-0 transition-opacity duration-200">
-              <div className="flex items-center gap-1.5">
-                <span className="font-bold text-sm tracking-tight text-[#F5F1E9] leading-tight">
-                  FileMind
-                </span>
-                {isElite ? (
-                  <ProBadge variant="elite-pill" size="xs" label="ELITE" />
-                ) : isPro ? (
-                  <ProBadge variant="gold-pill" size="xs" label="PRO" />
-                ) : (
-                  <span className="text-[9px] bg-[#2E3036] text-[#A8A49B] px-1.5 py-0.2 rounded font-semibold uppercase tracking-wider">
-                    FREE
-                  </span>
-                )}
-              </div>
-              <span className="text-[11px] font-medium text-[#C5A878] leading-tight">
-                {isElite ? 'Elite Intelligence' : isPro ? 'Pro Intelligence' : 'Document Intelligence'}
+              <span className="font-bold text-sm tracking-tight text-[#F5F1E9] leading-tight">
+                FileMind
+              </span>
+              <span className="text-[11px] font-medium text-[#A8A49B] leading-tight">
+                Document Intelligence
               </span>
             </div>
           )}
@@ -238,7 +227,7 @@ export function Sidebar({ user }: { user: { email?: string; app_metadata?: Recor
                   ) : null}
                 </div>
                 <span className="text-[11px] text-[#A8A49B] truncate leading-snug" title={user?.email}>
-                  {isElite ? 'Elite Member' : isPro ? 'Pro Intelligence' : user?.email}
+                  {user?.email || (isElite ? 'Elite' : isPro ? 'Pro' : 'Free')}
                 </span>
               </div>
             )}

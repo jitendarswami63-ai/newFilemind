@@ -17,7 +17,9 @@ export const STALE_INDEXING_LOCK_MS = 75_000
 
 export const RATE_COOLDOWN_POLL_GAP_MS = 65_000
 export const FAST_WAVE_POLL_GAP_MS = 3_000
-export const RATE_LIMIT_MESSAGE_REGEX = /cooling down|rate limit|65s|tpm/i
+export const MIN_COOLDOWN_GAP_MS = 5_000
+export const MAX_COOLDOWN_GAP_MS = 300_000
+export const RATE_LIMIT_MESSAGE_REGEX = /cooling down|rate limit|65s|retry[-_\s]*(?:in|after)|tpm/i
 
 /**
  * Computes safe wall-time budget remaining for inline vector indexing after PDF extraction,
@@ -40,14 +42,31 @@ export function computeRemainingIndexingBudgetMs(
   return Math.min(MAX_INLINE_INDEXING_WALL_TIME_MS, Math.max(0, remainingMs - 4_000))
 }
 
+/**
+ * Extracts an explicit cooldown wait duration (ms) from a persisted cooldown message
+ * (e.g., "after ~42s" or "retry in 30s"). Falls back to RATE_COOLDOWN_POLL_GAP_MS.
+ */
+export function parseCooldownGapFromMessage(embeddingError?: string | null): number | null {
+  if (!embeddingError) return null
+  const match = embeddingError.match(/(?:after|in|wait)\s*~?\s*(\d{1,3})\s*s\b/i)
+  if (!match) return null
+  const ms = Number(match[1]) * 1000
+  if (!Number.isFinite(ms) || ms <= 0) return null
+  return Math.min(MAX_COOLDOWN_GAP_MS, Math.max(MIN_COOLDOWN_GAP_MS, ms))
+}
+
 export function getIndexingCooldownRequirement(embeddingError?: string | null): {
   needsRateCooldown: boolean
   requiredGapMs: number
 } {
   const needsRateCooldown = RATE_LIMIT_MESSAGE_REGEX.test(embeddingError || '')
+  if (!needsRateCooldown) {
+    return { needsRateCooldown: false, requiredGapMs: FAST_WAVE_POLL_GAP_MS }
+  }
+  const explicitGap = parseCooldownGapFromMessage(embeddingError)
   return {
-    needsRateCooldown,
-    requiredGapMs: needsRateCooldown ? RATE_COOLDOWN_POLL_GAP_MS : FAST_WAVE_POLL_GAP_MS,
+    needsRateCooldown: true,
+    requiredGapMs: explicitGap ?? RATE_COOLDOWN_POLL_GAP_MS,
   }
 }
 

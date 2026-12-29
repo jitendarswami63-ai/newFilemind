@@ -103,6 +103,7 @@ export async function GET(req: Request) {
       liveDetails,
     })
   } catch (error: unknown) {
-    return NextResponse.json({ error: error instanceof Error ? error.message : 'Internal server error' }, { status: 500 })
+    console.error('[Payment Details API] Unexpected error:', error instanceof Error ? error.message : 'error')
+    return NextResponse.json({ error: 'Unable to retrieve payment details.' }, { status: 500 })
   }
 }

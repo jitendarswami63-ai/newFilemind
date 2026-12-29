@@ -178,37 +178,46 @@ export class StorageService {
   public async uploadBuffer(
     storagePath: string,
     buffer: Buffer,
-    contentType?: string
+    contentType?: string,
+    targetProvider?: StorageProvider,
+    options?: { ifNoneMatch?: string }
   ): Promise<{ success: boolean; provider: StorageProvider }> {
     const finalContentType = contentType || detectFileFormat(storagePath).mimeType || 'application/octet-stream'
 
-    if (this.isR2Enabled()) {
-      const client = getR2Client()
-      const bucket = getR2BucketName()
+    // Explicitly preserve Supabase Storage ONLY when updating an existing legacy Supabase document.
+    if (targetProvider === 'supabase') {
+      const admin = getSupabaseAdmin()
+      const { error } = await admin.storage.from('documents').upload(storagePath, buffer, {
+        contentType: finalContentType,
+        upsert: options?.ifNoneMatch === '*' ? false : true,
+      })
 
-      await client.send(
-        new PutObjectCommand({
-          Bucket: bucket,
-          Key: storagePath,
-          Body: buffer,
-          ContentType: finalContentType,
-        })
-      )
+      if (error) {
+        throw new Error(`Failed to upload to Supabase storage: ${error.message}`)
+      }
 
-      return { success: true, provider: 'r2' }
+      return { success: true, provider: 'supabase' }
     }
 
-    const admin = getSupabaseAdmin()
-    const { error } = await admin.storage.from('documents').upload(storagePath, buffer, {
-      contentType: finalContentType,
-      upsert: true,
-    })
-
-    if (error) {
-      throw new Error(`Failed to upload to storage: ${error.message}`)
+    // All new uploads (and explicit targetProvider === 'r2') require Cloudflare R2 — never fall back silently.
+    if (!this.isR2Enabled()) {
+      throw new Error('Cloudflare R2 storage is not configured. Refusing to fall back to Supabase Storage.')
     }
 
-    return { success: true, provider: 'supabase' }
+    const client = getR2Client()
+    const bucket = getR2BucketName()
+
+    await client.send(
+      new PutObjectCommand({
+        Bucket: bucket,
+        Key: storagePath,
+        Body: buffer,
+        ContentType: finalContentType,
+        ...(options?.ifNoneMatch ? { IfNoneMatch: options.ifNoneMatch } : {}),
+      })
+    )
+
+    return { success: true, provider: 'r2' }
   }
 
   public async deleteFile(storagePath: string, provider?: StorageProvider): Promise<boolean> {
@@ -232,7 +241,7 @@ export class StorageService {
       }
     }
 
-    if (!provider || provider === 'supabase' || !r2Success) {
+    if (!provider || provider === 'supabase') {
       try {
         const admin = getSupabaseAdmin()
         await admin.storage.from('documents').remove([storagePath])

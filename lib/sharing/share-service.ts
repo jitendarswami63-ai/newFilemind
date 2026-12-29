@@ -1,5 +1,6 @@
 import crypto from 'crypto'
 import { createClient as createSupabaseClient, type SupabaseClient } from '@supabase/supabase-js'
+import { enforceRateLimit } from '@/lib/security/rate-limit'
 
 export type SharingMode = 'public' | 'restricted'
 
@@ -29,6 +30,7 @@ export interface PublicShareValidationResult {
     mime_type: string | null
     storage_path: string
     storage_provider?: string | null
+    is_locked?: boolean | null
     created_at: string
   }
 }
@@ -304,9 +306,10 @@ export async function updateShareSettings(
  */
 export async function validatePublicShareToken(
   rawToken: string,
-  clientIp: string = '127.0.0.1'
+  clientIp: string = 'unknown'
 ): Promise<PublicShareValidationResult> {
-  if (!checkTokenRateLimit(clientIp)) {
+  const rateLimit = await enforceRateLimit('share_public', 'ip', clientIp)
+  if (!rateLimit.allowed) {
     return { valid: false, reason: 'RATE_LIMITED' }
   }
 
@@ -357,20 +360,31 @@ export async function validatePublicShareToken(
     .eq('id', share.document_id)
     .single()
 
+  const isMissingStorageProviderCol = Boolean(
+    docError &&
+      docError.code === '42703' &&
+      typeof docError.message === 'string' &&
+      /storage_provider/i.test(docError.message)
+  )
+
   if (initialDoc) {
     doc = initialDoc
-  } else if (docError && (docError.code === '42703' || docError.message?.includes('storage_provider') || docError.message?.includes('is_locked'))) {
-    const { data: fallbackDoc } = await admin
+  } else if (isMissingStorageProviderCol) {
+    const { data: fallbackDoc, error: fallbackErr } = await admin
       .from('documents')
-      .select('id, filename, file_size, mime_type, storage_path, created_at')
+      .select('id, filename, file_size, mime_type, storage_path, is_locked, created_at')
       .eq('id', share.document_id)
       .single()
-    if (fallbackDoc) {
-      doc = { ...fallbackDoc, storage_provider: undefined, is_locked: false }
+    if (!fallbackErr && fallbackDoc) {
+      doc = { ...fallbackDoc, storage_provider: undefined }
     }
   }
 
-  if (!doc || doc.is_locked) {
+  const isEncryptedObject = Boolean(
+    doc?.storage_path && doc.storage_path.toLowerCase().endsWith('.enc')
+  )
+
+  if (!doc || typeof doc.is_locked !== 'boolean' || doc.is_locked || isEncryptedObject) {
     return { valid: false, reason: 'NOT_FOUND', share }
   }
 

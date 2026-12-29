@@ -1,6 +1,7 @@
 'use client'
 
 import React, { useEffect, useState, useCallback, useRef, useTransition } from 'react'
+import { useRouter, usePathname, useSearchParams } from 'next/navigation'
 import { DocumentCard } from './DocumentCard'
 import type { DocumentItem, PaginationMeta, FilterStatus } from '@/types'
 import {
@@ -52,12 +53,34 @@ const CATEGORY_TABS: { key: FileCategoryFilter; label: string }[] = [
   { key: 'other', label: 'Other' },
 ]
 
+const VALID_STATUS_FILTERS: FilterStatus[] = ['all', 'locked', 'ready', 'processing', 'failed']
+const VALID_CATEGORY_FILTERS: FileCategoryFilter[] = [
+  'all', 'documents', 'pdfs', 'images', 'spreadsheets', 'presentations', 'videos', 'audio', 'archives', 'code', 'other',
+]
+
+function parseStatusParam(raw: string | null): FilterStatus {
+  const lower = (raw || '').toLowerCase()
+  if (lower === 'completed') return 'ready'
+  return VALID_STATUS_FILTERS.includes(lower as FilterStatus) ? (lower as FilterStatus) : 'all'
+}
+
+function parseCategoryParam(raw: string | null): FileCategoryFilter {
+  const lower = (raw || '').toLowerCase()
+  return VALID_CATEGORY_FILTERS.includes(lower as FileCategoryFilter) ? (lower as FileCategoryFilter) : 'all'
+}
+
 export function DocumentList() {
+  const router = useRouter()
+  const pathname = usePathname()
+  const searchParams = useSearchParams()
+  const urlStatus = parseStatusParam(searchParams.get('status'))
+  const urlCategory = parseCategoryParam(searchParams.get('category'))
+
+  const statusFilter: FilterStatus = urlStatus
+  const categoryFilter: FileCategoryFilter = urlCategory
   const [documents, setDocuments] = useState<DocumentItem[]>([])
   const [pagination, setPagination] = useState<PaginationMeta | null>(null)
   const [page, setPage] = useState<number>(1)
-  const [statusFilter, setStatusFilter] = useState<FilterStatus>('all')
-  const [categoryFilter, setCategoryFilter] = useState<FileCategoryFilter>('all')
   const [searchTerm, setSearchTerm] = useState<string>('')
   const [debouncedSearch, setDebouncedSearch] = useState<string>('')
   const [sortBy, setSortBy] = useState<'created_at' | 'filename' | 'file_size'>('created_at')
@@ -78,6 +101,25 @@ export function DocumentList() {
     }, 250)
     return () => clearTimeout(handler)
   }, [searchTerm])
+
+  const updateUrlParams = useCallback(
+    (nextStatus: FilterStatus, nextCategory: FileCategoryFilter) => {
+      const params = new URLSearchParams(searchParams.toString())
+      if (nextStatus === 'all') {
+        params.delete('status')
+      } else {
+        params.set('status', nextStatus)
+      }
+      if (nextCategory === 'all') {
+        params.delete('category')
+      } else {
+        params.set('category', nextCategory)
+      }
+      const qs = params.toString()
+      router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false })
+    },
+    [pathname, router, searchParams]
+  )
 
   const fetchDocuments = useCallback(async (isSilent = false) => {
     if (!isSilent) setLoading(true)
@@ -114,7 +156,31 @@ export function DocumentList() {
       if (data && typeof data === 'object' && Array.isArray(data.documents)) {
         setDocuments(data.documents)
         if (data.pagination) {
-          setPagination(data.pagination)
+          const p = data.pagination as {
+            page?: number
+            limit?: number
+            totalCount?: number
+            total?: number
+            totalPages?: number
+            hasMore?: boolean
+          }
+          const rawTotal = typeof p.totalCount === 'number' ? p.totalCount : typeof p.total === 'number' ? p.total : 0
+          const safeTotal = Number.isFinite(rawTotal) ? Math.max(0, rawTotal) : 0
+          const safeLimit = typeof p.limit === 'number' && Number.isFinite(p.limit) && p.limit > 0 ? p.limit : limit
+          const safePage = typeof p.page === 'number' && Number.isFinite(p.page) && p.page > 0 ? p.page : page
+          const safeTotalPages =
+            typeof p.totalPages === 'number' && Number.isFinite(p.totalPages) && p.totalPages >= 0
+              ? p.totalPages
+              : safeTotal === 0
+              ? 0
+              : Math.ceil(safeTotal / safeLimit)
+          setPagination({
+            page: safePage,
+            limit: safeLimit,
+            totalCount: safeTotal,
+            totalPages: safeTotalPages,
+            hasMore: typeof p.hasMore === 'boolean' ? p.hasMore : safePage < safeTotalPages,
+          })
         }
         setError(null)
       } else if (Array.isArray(data)) {
@@ -298,17 +364,17 @@ export function DocumentList() {
   const handleStatusFilterChange = (newFilter: FilterStatus) => {
     startTransition(() => {
       setLoading(true)
-      setStatusFilter(newFilter)
       setPage(1)
     })
+    updateUrlParams(newFilter, categoryFilter)
   }
 
   const handleCategoryFilterChange = (newCat: FileCategoryFilter) => {
     startTransition(() => {
       setLoading(true)
-      setCategoryFilter(newCat)
       setPage(1)
     })
+    updateUrlParams(statusFilter, newCat)
   }
 
   return (
@@ -509,41 +575,50 @@ export function DocumentList() {
         </div>
       )}
 
-      {pagination && pagination.totalPages > 1 && (
-        <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-4 border-t border-[#E5DED1]">
-          <p className="text-xs text-[#777064] font-mono">
-            Showing {(pagination.page - 1) * pagination.limit + 1}–
-            {Math.min(pagination.page * pagination.limit, pagination.totalCount)} of{' '}
-            {pagination.totalCount} files
-          </p>
+      {pagination && pagination.totalCount > 0 && (() => {
+        const safeTotal = Number.isFinite(pagination.totalCount) ? Math.max(0, pagination.totalCount) : 0
+        const safeLimit = Number.isFinite(pagination.limit) && pagination.limit > 0 ? pagination.limit : limit
+        const safePage = Number.isFinite(pagination.page) && pagination.page > 0 ? pagination.page : 1
+        const safeTotalPages = Math.max(1, Number.isFinite(pagination.totalPages) ? pagination.totalPages : Math.ceil(safeTotal / safeLimit))
+        const startIdx = safeTotal === 0 ? 0 : (safePage - 1) * safeLimit + 1
+        const endIdx = Math.min(safePage * safeLimit, safeTotal)
 
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              disabled={pagination.page <= 1}
-              onClick={() => handlePageChange(pagination.page - 1)}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-semibold bg-[#FFFCF5] hover:bg-[#F3EFE5] disabled:opacity-40 disabled:cursor-not-allowed border border-[#E5DED1] text-[#292720] transition-all cursor-pointer shadow-2xs"
-            >
-              <ChevronLeft className="h-3.5 w-3.5" />
-              <span>Previous</span>
-            </button>
+        return (
+          <div className="flex flex-col sm:flex-row items-center justify-between gap-3 pt-4 border-t border-[#E5DED1]">
+            <p className="text-xs text-[#777064] font-mono">
+              Showing {startIdx}–{endIdx} of {safeTotal} {safeTotal === 1 ? 'file' : 'files'}
+            </p>
 
-            <span className="px-3 py-1 rounded-xl bg-[#FAF5EC] border border-[#E5DED1] text-xs font-mono font-bold text-[#9C7D47]">
-              {pagination.page} / {pagination.totalPages}
-            </span>
+            {safeTotalPages > 1 && (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={safePage <= 1}
+                  onClick={() => handlePageChange(safePage - 1)}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-semibold bg-[#FFFCF5] hover:bg-[#F3EFE5] disabled:opacity-40 disabled:cursor-not-allowed border border-[#E5DED1] text-[#292720] transition-all cursor-pointer shadow-2xs"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" />
+                  <span>Previous</span>
+                </button>
 
-            <button
-              type="button"
-              disabled={!pagination.hasMore && pagination.page >= pagination.totalPages}
-              onClick={() => handlePageChange(pagination.page + 1)}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-semibold bg-[#FFFCF5] hover:bg-[#F3EFE5] disabled:opacity-40 disabled:cursor-not-allowed border border-[#E5DED1] text-[#292720] transition-all cursor-pointer shadow-2xs"
-            >
-              <span>Next</span>
-              <ChevronRight className="h-3.5 w-3.5" />
-            </button>
+                <span className="px-3 py-1 rounded-xl bg-[#FAF5EC] border border-[#E5DED1] text-xs font-mono font-bold text-[#9C7D47]">
+                  {safePage} / {safeTotalPages}
+                </span>
+
+                <button
+                  type="button"
+                  disabled={!pagination.hasMore && safePage >= safeTotalPages}
+                  onClick={() => handlePageChange(safePage + 1)}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-semibold bg-[#FFFCF5] hover:bg-[#F3EFE5] disabled:opacity-40 disabled:cursor-not-allowed border border-[#E5DED1] text-[#292720] transition-all cursor-pointer shadow-2xs"
+                >
+                  <span>Next</span>
+                  <ChevronRight className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
           </div>
-        </div>
-      )}
+        )
+      })()}
     </div>
   )
 }

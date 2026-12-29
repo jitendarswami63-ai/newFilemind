@@ -92,8 +92,8 @@ export function MobileNav({ user }: { user: { email?: string; app_metadata?: Rec
                   <span className="font-bold text-sm tracking-tight text-[#F5F1E9]">
                     FileMind
                   </span>
-                  <span className="text-[10px] font-medium text-[#C5A878]">
-                    {isElite ? 'Elite Intelligence' : isPro ? 'Pro Intelligence' : 'Document Intelligence'}
+                  <span className="text-[10px] font-medium text-[#A8A49B]">
+                    Document Intelligence
                   </span>
                 </div>
               </Link>
@@ -217,7 +217,7 @@ export function MobileNav({ user }: { user: { email?: string; app_metadata?: Rec
                     ) : null}
                   </div>
                   <span className="text-[11px] text-[#A8A49B] truncate leading-snug">
-                    {isElite ? 'Elite Member' : isPro ? 'Pro Intelligence' : user?.email}
+                    {user?.email || (isElite ? 'Elite' : isPro ? 'Pro' : 'Free')}
                   </span>
                 </div>
               </Link>
@@ -250,16 +250,9 @@ export function MobileNav({ user }: { user: { email?: string; app_metadata?: Rec
             className="h-full w-full object-contain"
           />
         </div>
-        <div className="flex items-center gap-1.5">
-          <span className="font-bold text-base tracking-tight text-[#292720]">
-            FileMind
-          </span>
-          {isElite ? (
-            <ProBadge variant="elite-pill" size="xs" label="ELITE" />
-          ) : isPro ? (
-            <ProBadge variant="gold-pill" size="xs" label="PRO" />
-          ) : null}
-        </div>
+        <span className="font-bold text-base tracking-tight text-[#292720]">
+          FileMind
+        </span>
       </Link>
 
       <button
