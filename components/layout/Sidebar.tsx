@@ -166,15 +166,21 @@ export function Sidebar({ user }: { user: { email?: string; app_metadata?: Recor
               <div key={item.name} className="relative group">
                 <Link
                   href={item.href}
-                  className={`flex items-center gap-2.5 py-2.5 text-xs font-medium transition-all ${
+                  className={`relative flex items-center gap-2.5 py-2.5 text-xs font-medium transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
                     isCollapsed ? 'justify-center px-2 rounded-xl' : 'px-3 rounded-xl'
                   } ${
                     isActive
-                      ? 'bg-[#34332F] text-[#F5F1E9] font-semibold border-l-2 border-[#C5A878] shadow-xs'
-                      : 'text-[#A8A49B] hover:text-[#F5F1E9] hover:bg-[#24262B]'
+                      ? 'bg-[#34332F] text-[#F5F1E9] font-semibold shadow-xs'
+                      : 'text-[#A8A49B] hover:text-[#F5F1E9] hover:bg-[#24262B] hover:translate-x-0.5'
                   }`}
                   title={isCollapsed ? item.name : undefined}
                 >
+                  <span
+                    aria-hidden="true"
+                    className={`absolute left-0 top-1.5 bottom-1.5 w-0.5 rounded-full bg-[#C5A878] transition-all duration-300 ease-[cubic-bezier(0.34,1.56,0.64,1)] ${
+                      isActive ? 'opacity-100 scale-y-100' : 'opacity-0 scale-y-0'
+                    }`}
+                  />
                   <item.icon
                     className={`h-4 w-4 flex-shrink-0 transition-colors ${
                       isActive ? 'text-[#C5A878]' : 'text-[#A8A49B] group-hover:text-[#F5F1E9]'

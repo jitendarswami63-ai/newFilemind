@@ -1,4 +1,10 @@
 import { GoogleGenAI, Type } from '@google/genai'
+import {
+  MonthlyBudgetExceededError,
+  calculateActualCostInr,
+  estimateMaxRequestCostInr,
+  reserveMonthlySpending,
+} from './telemetry/spending-controller.ts'
 import type { NormalizedMetadataItem } from './schema'
 import type { TelemetryContext } from './providers/types.ts'
 import {
@@ -218,6 +224,32 @@ async function generateStructuredJsonWithTelemetry<T>({
       isByok: Boolean(telemetry?.isByok),
     })
 
+    const estMetaInTokens = Math.max(512, contents.reduce((s, c) => s + (typeof c.text === 'string' ? Math.ceil(c.text.length / 3.5) : 512), 0))
+    const metaBudget = await reserveMonthlySpending({
+      reservationId: `${requestId}:meta:${attemptNumber}`,
+      provider: 'gemini',
+      model,
+      operation: telemetry?.feature || feature,
+      estimatedInr: estimateMaxRequestCostInr({
+        provider: 'gemini',
+        model,
+        inputTokens: estMetaInTokens,
+        outputTokens: 1024,
+      }),
+      isByok: Boolean(telemetry?.isByok),
+      userId: telemetry?.userId,
+      documentId: telemetry?.documentId,
+    })
+
+    if (!metaBudget.allowed) {
+      throw new MonthlyBudgetExceededError({
+        spentInr: metaBudget.confirmedInr,
+        reservedInr: metaBudget.reservedInr,
+        limitInr: metaBudget.limitInr,
+        estimatedInr: metaBudget.estimatedInr,
+      })
+    }
+
     try {
       const genPromise = geminiClient.models.generateContent({
         model,
@@ -245,6 +277,14 @@ async function generateStructuredJsonWithTelemetry<T>({
       const response = await Promise.race([genPromise, timeoutPromise])
       const durationMs = Date.now() - attemptStart
       const usage = extractGeminiUsageMetadata(response, { operationType: 'generate' })
+      await metaBudget.reconcile(
+        calculateActualCostInr({
+          provider: 'gemini',
+          model,
+          inputTokens: usage.inputTokens ?? estMetaInTokens,
+          outputTokens: usage.outputTokens ?? Math.ceil((response?.text?.length || 0) / 4),
+        })
+      )
       const rawJson = response?.text?.trim()
       const finishReason = (
         response as { candidates?: Array<{ finishReason?: string }> } | null | undefined
@@ -314,6 +354,29 @@ async function generateStructuredJsonWithTelemetry<T>({
                 }
               : item
           )
+          const paraphraseBudget = await reserveMonthlySpending({
+            reservationId: `${requestId}:meta_para:${attemptNumber}`,
+            provider: 'gemini',
+            model,
+            operation: telemetry?.feature || feature,
+            estimatedInr: estimateMaxRequestCostInr({
+              provider: 'gemini',
+              model,
+              inputTokens: estMetaInTokens,
+              outputTokens: 1024,
+            }),
+            isByok: Boolean(telemetry?.isByok),
+            userId: telemetry?.userId,
+            documentId: telemetry?.documentId,
+          })
+          if (!paraphraseBudget.allowed) {
+            throw new MonthlyBudgetExceededError({
+              spentInr: paraphraseBudget.confirmedInr,
+              reservedInr: paraphraseBudget.reservedInr,
+              limitInr: paraphraseBudget.limitInr,
+              estimatedInr: paraphraseBudget.estimatedInr,
+            })
+          }
           const pRes = await Promise.race([
             geminiClient.models.generateContent({
               model,
@@ -329,6 +392,15 @@ async function generateStructuredJsonWithTelemetry<T>({
               setTimeout(() => reject(new Error(`${feature} paraphrase retry timeout`)), Math.min(perModelTimeoutMs, 12_000))
             ),
           ])
+          const pUsage = extractGeminiUsageMetadata(pRes, { operationType: 'generate' })
+          await paraphraseBudget.reconcile(
+            calculateActualCostInr({
+              provider: 'gemini',
+              model,
+              inputTokens: pUsage.inputTokens ?? estMetaInTokens,
+              outputTokens: pUsage.outputTokens ?? Math.ceil((pRes?.text?.length || 0) / 4),
+            })
+          )
           const pJson = pRes?.text?.trim()
           if (pJson) {
             const pParsed = JSON.parse(pJson) as T
@@ -362,6 +434,8 @@ async function generateStructuredJsonWithTelemetry<T>({
         break
       }
     } catch (err: unknown) {
+      await metaBudget.release()
+      if (err instanceof MonthlyBudgetExceededError) throw err
       const durationMs = Date.now() - attemptStart
       const classified = classifyProviderError(err)
 

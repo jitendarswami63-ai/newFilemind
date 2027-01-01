@@ -20,12 +20,12 @@ export interface AiAlertConfigRow {
 
 export const DEFAULT_ALERT_CONFIG: AiAlertConfigRow = {
   id: 'global',
-  daily_spend_budget_usd: 5,
-  monthly_spend_budget_usd: 50,
-  user_warning_thresholds: [75, 90, 100],
+  daily_spend_budget_usd: 0.29,
+  monthly_spend_budget_usd: 2.08,
+  user_warning_thresholds: [50, 75, 90, 100],
   high_token_request_threshold: 150_000,
-  spend_spike_hourly_usd: 2,
-  excessive_retry_threshold: 5,
+  spend_spike_hourly_usd: 0.2,
+  excessive_retry_threshold: 3,
   repeated_quota_error_threshold: 5,
   repeated_indexing_fail_threshold: 3,
   provider_outage_5xx_threshold: 5,

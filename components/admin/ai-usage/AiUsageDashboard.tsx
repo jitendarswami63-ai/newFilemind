@@ -1,19 +1,21 @@
 'use client'
 
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   AlertTriangle,
   BarChart3,
   Clock,
-  Coins,
   Cpu,
   Database,
+  FileText,
   IndianRupee,
+  LayoutDashboard,
   RefreshCw,
   ShieldAlert,
-  Sparkles,
+  ShieldCheck,
   Users,
+  Wallet,
   Wifi,
   WifiOff,
   Zap,
@@ -26,7 +28,6 @@ import type {
 } from './types'
 import {
   formatCompactTokens,
-  formatFeatureLabel,
   formatInr,
   formatShortTime,
   formatUsd,
@@ -57,12 +58,17 @@ interface AiUsageDashboardProps {
 
 type DashboardTab =
   | 'overview'
-  | 'model_allocations'
-  | 'providers'
-  | 'insights'
-  | 'users_limits'
-  | 'leaderboards_finance'
-  | 'health_alerts'
+  | 'budgets'
+  | 'usage_analytics'
+  | 'models_providers'
+  | 'documents'
+  | 'users_plans'
+  | 'operations_alerts'
+  | 'activity'
+
+const MONTHLY_HARD_STOP_INR = 180
+const MONTHLY_TARGET_INR = 200
+const MONTHLY_RESERVE_INR = 20
 
 export function AiUsageDashboard({
   initialSnapshot,
@@ -81,7 +87,7 @@ export function AiUsageDashboard({
   const [showInr, setShowInr] = useState(true)
   const [isRefreshing, setIsRefreshing] = useState(false)
 
-  // Filters
+  // Shared Global Filters
   const [range, setRange] = useState<string>(initialSnapshot.window.range || '24h')
   const [customFrom, setCustomFrom] = useState<string>('')
   const [customTo, setCustomTo] = useState<string>('')
@@ -118,17 +124,7 @@ export function AiUsageDashboard({
       userSort,
       userPage,
     }
-  }, [
-    range,
-    customFrom,
-    customTo,
-    planFilter,
-    featureFilter,
-    providerFilter,
-    userSearch,
-    userSort,
-    userPage,
-  ])
+  }, [range, customFrom, customTo, planFilter, featureFilter, providerFilter, userSearch, userSort, userPage])
 
   const refreshSnapshot = useCallback(async (showSpinner = true) => {
     const f = filtersRef.current
@@ -261,11 +257,7 @@ export function AiUsageDashboard({
 
       setLiveFeed((prev) => {
         const filtered = prev.filter(
-          (row) =>
-            !(
-              row.requestId === item.requestId &&
-              row.attemptNumber === item.attemptNumber
-            )
+          (row) => !(row.requestId === item.requestId && row.attemptNumber === item.attemptNumber)
         )
         return [item, ...filtered].slice(0, 50)
       })
@@ -275,10 +267,7 @@ export function AiUsageDashboard({
         if (pulse.event === 'request_started') {
           nextOverview.currentlyActiveRequests += 1
         } else {
-          nextOverview.currentlyActiveRequests = Math.max(
-            0,
-            nextOverview.currentlyActiveRequests - 1
-          )
+          nextOverview.currentlyActiveRequests = Math.max(0, nextOverview.currentlyActiveRequests - 1)
         }
         return { ...prev, overview: nextOverview }
       })
@@ -328,7 +317,6 @@ export function AiUsageDashboard({
     onRefreshRequested: handleFullRefresh,
   })
 
-  // Trigger snapshot refresh cleanly when filters change
   const isFirstRender = useRef(true)
   useEffect(() => {
     if (isFirstRender.current) {
@@ -344,7 +332,6 @@ export function AiUsageDashboard({
     return () => clearTimeout(t)
   }, [range, customFrom, customTo, planFilter, featureFilter, providerFilter, refreshSnapshot, refreshUsers, refreshCommandCenter])
 
-  // Debounce user search / sort / page changes
   const isFirstUsersRender = useRef(true)
   useEffect(() => {
     if (isFirstUsersRender.current) {
@@ -360,156 +347,101 @@ export function AiUsageDashboard({
   const ov = snapshot.overview
   const openAlertCount = snapshot.alerts.filter((a) => a.status === 'open').length
 
-  const kpiCards = [
-    { label: 'Input Tokens Today', value: formatCompactTokens(ov.totalInputTokensToday), sub: `${ov.totalInputTokensToday.toLocaleString()} exact` },
-    { label: 'Output Tokens Today', value: formatCompactTokens(ov.totalOutputTokensToday), sub: `${ov.totalOutputTokensToday.toLocaleString()} exact` },
-    { label: 'Thinking Tokens', value: formatCompactTokens(ov.totalThinkingTokensToday), sub: 'Billable reasoning tokens' },
-    { label: 'Cached Tokens', value: formatCompactTokens(ov.totalCachedTokensToday), sub: 'Cache-hit input tokens' },
-    { label: 'Embedding Tokens', value: formatCompactTokens(ov.totalEmbeddingTokensToday), sub: 'Vectors + search queries' },
-    { label: 'Combined AI Tokens', value: formatCompactTokens(ov.combinedTokensToday), sub: 'Total platform consumption today', accent: true },
-    { label: 'Est. Spend Today', value: formatUsd(ov.estimatedCostTodayUsd), sub: showInr ? formatInr(ov.estimatedCostTodayInr) : 'USD estimate only', accent: true },
-    { label: 'Est. Spend This Month', value: formatUsd(ov.estimatedCostMonthUsd), sub: showInr ? formatInr(ov.estimatedCostMonthInr) : 'Monthly estimated run-rate' },
-    { label: 'Total AI Requests', value: ov.totalRequestsToday.toLocaleString(), sub: `${ov.successfulRequestsToday} ok / ${ov.failedRequestsToday} fail` },
-    { label: 'Active AI Requests', value: ov.currentlyActiveRequests.toLocaleString(), sub: `${ov.activeUsersToday} active users today`, pulse: ov.currentlyActiveRequests > 0 },
-    { label: 'Quota Errors (429)', value: ov.quotaErrors429Today.toLocaleString(), sub: `${ov.serverErrors5xxToday} HTTP 5xx errors`, danger: ov.quotaErrors429Today > 0 },
-    { label: 'Avg Response Time', value: ov.avgResponseTimeMsToday != null ? `${ov.avgResponseTimeMsToday} ms` : 'N/A', sub: 'Mean provider latency today' },
+  // Real provider health derived strictly from commandCenter.providers (never API key presence)
+  const providerHealthCounts = useMemo(() => {
+    let healthy = 0
+    let degraded = 0
+    let failed = 0
+    for (const p of commandCenter.providers || []) {
+      const s = String(p.status || '').toLowerCase()
+      if (s === 'healthy' || s === 'operational') healthy++
+      else if (s === 'degraded' || s === 'warning') degraded++
+      else if (s === 'down' || s === 'outage' || s === 'failed' || s === 'error') failed++
+      else degraded++
+    }
+    return { healthy, degraded, failed, total: (commandCenter.providers || []).length }
+  }, [commandCenter.providers])
+
+  const monthSpendInr = Number(ov.estimatedCostMonthInr || 0)
+  const budgetRemainingInr = Math.max(0, MONTHLY_HARD_STOP_INR - monthSpendInr)
+  const budgetPct = Math.min(100, (monthSpendInr / MONTHLY_HARD_STOP_INR) * 100)
+  const budgetStatusLabel =
+    monthSpendInr >= MONTHLY_HARD_STOP_INR
+      ? 'Exhausted'
+      : budgetPct >= 90
+        ? 'Critical'
+        : budgetPct >= 75
+          ? 'Warning'
+          : 'Healthy'
+  const budgetToneClass =
+    budgetStatusLabel === 'Exhausted' || budgetStatusLabel === 'Critical'
+      ? 'bg-red-50 text-red-700 border-red-200'
+      : budgetStatusLabel === 'Warning'
+        ? 'bg-amber-50 text-amber-800 border-amber-200'
+        : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+
+  const tabs: Array<{ id: DashboardTab; label: string; icon: React.ComponentType<{ className?: string }>; badge?: number }> = [
+    { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+    { id: 'budgets', label: 'Budgets', icon: Wallet },
+    { id: 'usage_analytics', label: 'Usage Analytics', icon: BarChart3 },
+    { id: 'models_providers', label: 'Models & Providers', icon: Cpu },
+    { id: 'documents', label: 'Documents', icon: FileText },
+    { id: 'users_plans', label: 'Users & Plans', icon: Users },
+    { id: 'operations_alerts', label: 'Operations & Alerts', icon: ShieldAlert, badge: openAlertCount },
+    { id: 'activity', label: 'Activity', icon: Activity },
   ]
 
   return (
     <div className="space-y-6">
-      {/* Header Banner */}
-      <div className="bg-[#FFFCF5] border border-[#E5DED1] rounded-2xl p-6 shadow-2xs space-y-4">
+      {/* SECTION A — COMPACT HEADER */}
+      <div className="bg-[#FFFCF5] border border-[#E5DED1] rounded-2xl p-5 shadow-2xs space-y-4">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           <div className="space-y-1">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#9C7D47]/15 border border-[#9C7D47]/30 text-[10px] font-bold text-[#9C7D47] uppercase tracking-wider">
-                <Cpu className="h-3 w-3" /> AI Telemetry & Cost Intelligence
-              </span>
               <span
-                className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider border ${
+                className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-semibold border ${
                   connectionStatus === 'connected'
                     ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
-                    : connectionStatus === 'migration_pending'
-                      ? 'bg-amber-50 border-amber-200 text-amber-800'
-                      : 'bg-amber-50 border-amber-200 text-amber-700'
+                    : 'bg-amber-50 border-amber-200 text-amber-800'
                 }`}
               >
                 {connectionStatus === 'connected' ? (
                   <>
                     <Wifi className="h-3 w-3" />
-                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                    LIVE STREAMING ({eventsReceived})
+                    Live ({eventsReceived})
                   </>
                 ) : connectionStatus === 'migration_pending' ? (
                   <>
-                    <Database className="h-3 w-3" /> Migration 19 Pending
+                    <Database className="h-3 w-3" />
+                    Migration Pending
                   </>
                 ) : (
                   <>
-                    <WifiOff className="h-3 w-3" /> {connectionStatus}
+                    <WifiOff className="h-3 w-3" />
+                    {connectionStatus}
                   </>
                 )}
               </span>
               {lastEventAt && (
-                <span className="text-[10px] text-[#777064] inline-flex items-center gap-1">
-                  <Clock className="h-3 w-3" /> Last push: {formatShortTime(lastEventAt)}
+                <span className="text-[11px] text-[#777064] inline-flex items-center gap-1">
+                  <Clock className="h-3 w-3" />
+                  Synced {formatShortTime(lastEventAt)}
                 </span>
               )}
             </div>
-            <h1 className="text-2xl font-extrabold tracking-tight text-[#292720]">
-              Live AI Usage, Token Analytics & Cost Intelligence
+            <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-[#292720]">
+              AI Usage &amp; Cost Intelligence
             </h1>
             <p className="text-xs text-[#777064]">
-              Real-time monitoring across Gemini, NVIDIA NIM, and Deepgram operations, per-user limits, pricing versions, provider health, and alerts.
+              Monitor AI consumption, spending, provider health and operational performance.
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 self-start lg:self-center">
-            <button
-              type="button"
-              onClick={() => setShowInr((v) => !v)}
-              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-bold transition-all ${
-                showInr
-                  ? 'bg-[#292720] border-[#292720] text-[#FAF6EE]'
-                  : 'bg-[#FAF6EE] border-[#E5DED1] text-[#292720]'
-              }`}
-            >
-              <IndianRupee className="h-3.5 w-3.5" />
-              USD + INR (₹{snapshot.fxRate.rate.toFixed(2)})
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                void refreshSnapshot(true)
-                void refreshUsers(true)
-              }}
-              disabled={isRefreshing}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-[#E5DED1] bg-[#FAF6EE] hover:bg-[#EFE9DC] text-xs font-bold text-[#292720]"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
-              Sync Snapshot
-            </button>
-          </div>
-        </div>
-
-        {/* Notices: Migration Pending + Estimated vs Actual Cost Disclaimer */}
-        {snapshot.migrationPending && (
-          <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-300 text-xs text-amber-900 flex items-start gap-2.5">
-            <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" />
-            <div>
-              <strong>Database Migration Pending:</strong>{' '}
-              <code>supabase/migrations/19_ai_usage_cost_intelligence.sql</code> has not been applied to your Supabase database yet. Once applied, historical rollups, atomic quotas, pricing versions, alerts, and live Broadcast updates become active immediately.
-            </div>
-          </div>
-        )}
-
-        <div className="px-3.5 py-2 rounded-xl bg-[#FAF6EE] border border-[#E5DED1] text-[11px] text-[#5A5448] flex flex-wrap items-center justify-between gap-2">
-          <span>
-            <strong>Cost Disclosure:</strong> {snapshot.costBillingNotice}
-          </span>
-          <span className="text-[10px] text-[#777064]">
-            FX Source: {snapshot.fxRate.source} ({formatShortTime(snapshot.fxRate.recorded_at)})
-          </span>
-        </div>
-
-        {/* Global Filters & Navigation Tabs */}
-        <div className="flex flex-col xl:flex-row xl:items-center justify-between gap-3 pt-1">
-          <div className="flex flex-wrap items-center gap-1.5">
-            {[
-              { id: 'overview', label: 'Executive Overview', icon: BarChart3 },
-              { id: 'model_allocations', label: 'Model Allocations & Agents', icon: Database },
-              { id: 'providers', label: 'Provider Intelligence', icon: Cpu },
-              { id: 'insights', label: 'Cost, Docs & Latency', icon: Activity },
-              { id: 'users_limits', label: 'Users & Limits', icon: Users },
-              { id: 'leaderboards_finance', label: 'Leaderboards & Pricing', icon: Coins },
-              { id: 'health_alerts', label: `Operations & Alerts${openAlertCount > 0 ? ` (${openAlertCount})` : ''}`, icon: ShieldAlert },
-            ].map((t) => {
-              const Icon = t.icon
-              const active = activeTab === t.id
-              return (
-                <button
-                  key={t.id}
-                  type="button"
-                  onClick={() => setActiveTab(t.id as DashboardTab)}
-                  className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition-all ${
-                    active
-                      ? 'bg-[#9C7D47] text-white shadow-xs'
-                      : 'bg-[#FAF6EE] border border-[#E5DED1] text-[#5A5448] hover:text-[#292720]'
-                  }`}
-                >
-                  <Icon className="h-3.5 w-3.5" />
-                  {t.label}
-                </button>
-              )
-            })}
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
             <select
               value={range}
               onChange={(e) => setRange(e.target.value)}
-              className="rounded-xl border border-[#E5DED1] bg-[#FAF6EE] px-2.5 py-1.5 font-semibold text-[#292720]"
+              className="h-9 rounded-xl border border-[#E5DED1] bg-[#FAF6EE] px-2.5 text-xs font-semibold text-[#292720]"
             >
               <option value="1h">Last 1 Hour</option>
               <option value="today">Today</option>
@@ -521,23 +453,297 @@ export function AiUsageDashboard({
               <option value="custom">Custom Range</option>
             </select>
 
-            {range === 'custom' && (
-              <>
-                <input
-                  type="date"
-                  value={customFrom}
-                  onChange={(e) => setCustomFrom(e.target.value)}
-                  className="rounded-xl border border-[#E5DED1] bg-[#FAF6EE] px-2 py-1.5 text-xs"
-                />
-                <input
-                  type="date"
-                  value={customTo}
-                  onChange={(e) => setCustomTo(e.target.value)}
-                  className="rounded-xl border border-[#E5DED1] bg-[#FAF6EE] px-2 py-1.5 text-xs"
-                />
-              </>
-            )}
+            <select
+              value={providerFilter}
+              onChange={(e) => setProviderFilter(e.target.value)}
+              className="h-9 rounded-xl border border-[#E5DED1] bg-[#FAF6EE] px-2.5 text-xs font-semibold text-[#292720]"
+            >
+              <option value="all">All Providers</option>
+              <option value="gemini">Gemini</option>
+              <option value="nvidia">NVIDIA NIM</option>
+              <option value="deepgram">Deepgram</option>
+            </select>
 
+            <button
+              type="button"
+              onClick={() => setShowInr((v) => !v)}
+              className={`h-9 inline-flex items-center gap-1.5 px-3 rounded-xl border text-xs font-semibold transition-colors cursor-pointer ${
+                showInr
+                  ? 'bg-[#292720] border-[#292720] text-[#FAF6EE]'
+                  : 'bg-[#FAF6EE] border-[#E5DED1] text-[#292720]'
+              }`}
+            >
+              <IndianRupee className="h-3.5 w-3.5" />
+              <span>{showInr ? `USD + INR (₹${snapshot.fxRate.rate.toFixed(2)})` : 'USD Only'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleFullRefresh}
+              disabled={isRefreshing}
+              className="h-9 inline-flex items-center gap-1.5 px-3 rounded-xl border border-[#E5DED1] bg-[#FAF6EE] hover:bg-[#EFE9DC] text-xs font-semibold text-[#292720] cursor-pointer"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+              <span>Refresh</span>
+            </button>
+          </div>
+        </div>
+
+        {range === 'custom' && (
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <input
+              type="date"
+              value={customFrom}
+              onChange={(e) => setCustomFrom(e.target.value)}
+              className="rounded-xl border border-[#E5DED1] bg-[#FAF6EE] px-2.5 py-1.5 text-xs"
+            />
+            <span className="text-[#777064]">to</span>
+            <input
+              type="date"
+              value={customTo}
+              onChange={(e) => setCustomTo(e.target.value)}
+              className="rounded-xl border border-[#E5DED1] bg-[#FAF6EE] px-2.5 py-1.5 text-xs"
+            />
+          </div>
+        )}
+
+        {snapshot.migrationPending && (
+          <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-xs text-amber-900 flex items-start gap-2">
+            <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" />
+            <span>
+              <strong>Database Migration Pending:</strong>{' '}
+              <code>19_ai_usage_cost_intelligence.sql</code> is not applied yet. Rollups, atomic quotas, and alerts activate once applied.
+            </span>
+          </div>
+        )}
+
+        <div className="px-3 py-1.5 rounded-xl bg-[#FAF6EE] border border-[#E5DED1] text-[11px] text-[#5A5448] flex flex-wrap items-center justify-between gap-2">
+          <span>
+            <strong className="text-[#292720]">Estimate Notice:</strong> {snapshot.costBillingNotice}
+          </span>
+          <span className="text-[10px] text-[#777064]">
+            FX: {snapshot.fxRate.source}
+          </span>
+        </div>
+
+        {/* CLEAN SINGLE-ROW TAB NAVIGATION */}
+        <div className="overflow-x-auto pb-0.5 -mx-1 px-1">
+          <div className="inline-flex items-center gap-1 min-w-max border-t border-[#E5DED1] pt-3">
+            {tabs.map((t) => {
+              const Icon = t.icon
+              const active = activeTab === t.id
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setActiveTab(t.id)}
+                  className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+                    active
+                      ? 'bg-[#292720] text-[#FFFCF5] shadow-2xs'
+                      : 'text-[#5A5448] hover:bg-[#FAF6EE] hover:text-[#292720]'
+                  }`}
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                  <span>{t.label}</span>
+                  {typeof t.badge === 'number' && t.badge > 0 && (
+                    <span
+                      className={`ml-0.5 px-1.5 py-0.5 rounded-full text-[10px] font-bold leading-none ${
+                        active ? 'bg-[#9C7D47] text-white' : 'bg-red-100 text-red-700'
+                      }`}
+                    >
+                      {t.badge}
+                    </span>
+                  )}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+      </div>
+
+      {/* TAB 1: OVERVIEW (Default — 6 Primary KPI Cards + Chart + Summary) */}
+      {activeTab === 'overview' && (
+        <div className="space-y-6">
+          {/* SECTION B — 6 PRIMARY EXECUTIVE KPI CARDS */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4">
+            {/* 1. Total AI Spend */}
+            <div className="rounded-2xl p-5 bg-[#FFFCF5] border border-[#9C7D47]/35 shadow-2xs flex flex-col justify-between gap-2">
+              <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[#777064]">
+                <span>Total AI Spend (Est.)</span>
+                <IndianRupee className="h-4 w-4 text-[#9C7D47]" />
+              </div>
+              <div className="text-2xl font-bold text-[#292720] tracking-tight">
+                {showInr ? formatInr(ov.estimatedCostMonthInr) : formatUsd(ov.estimatedCostMonthUsd)}
+              </div>
+              <div className="text-[11px] text-[#777064] flex flex-wrap items-center justify-between gap-1 pt-1 border-t border-[#E5DED1]">
+                <span>Today: <strong className="text-[#292720]">{showInr ? formatInr(ov.estimatedCostTodayInr) : formatUsd(ov.estimatedCostTodayUsd)}</strong></span>
+                <span className="font-mono">{formatUsd(ov.estimatedCostMonthUsd)} / mo</span>
+              </div>
+            </div>
+
+            {/* 2. Total AI Tokens */}
+            <div className="rounded-2xl p-5 bg-[#FFFCF5] border border-[#E5DED1] shadow-2xs flex flex-col justify-between gap-2">
+              <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[#777064]">
+                <span>Total AI Tokens (Today)</span>
+                <Database className="h-4 w-4 text-[#9C7D47]" />
+              </div>
+              <div className="text-2xl font-bold text-[#292720] tracking-tight">
+                {formatCompactTokens(ov.combinedTokensToday)}
+              </div>
+              <div className="text-[11px] text-[#777064] flex flex-wrap items-center gap-x-3 gap-y-0.5 pt-1 border-t border-[#E5DED1]">
+                <span>In: <strong className="text-[#292720]">{formatCompactTokens(ov.totalInputTokensToday)}</strong></span>
+                <span>Out: <strong className="text-[#292720]">{formatCompactTokens(ov.totalOutputTokensToday)}</strong></span>
+                <span>Emb: <strong className="text-[#292720]">{formatCompactTokens(ov.totalEmbeddingTokensToday)}</strong></span>
+              </div>
+            </div>
+
+            {/* 3. Total API Requests */}
+            <div className="rounded-2xl p-5 bg-[#FFFCF5] border border-[#E5DED1] shadow-2xs flex flex-col justify-between gap-2">
+              <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[#777064]">
+                <span>Total API Requests</span>
+                <Zap className={`h-4 w-4 ${ov.currentlyActiveRequests > 0 ? 'text-emerald-600 animate-pulse' : 'text-[#9C7D47]'}`} />
+              </div>
+              <div className="text-2xl font-bold text-[#292720] tracking-tight">
+                {ov.totalRequestsToday.toLocaleString()}
+              </div>
+              <div className="text-[11px] text-[#777064] flex flex-wrap items-center gap-x-3 pt-1 border-t border-[#E5DED1]">
+                <span className="text-emerald-700 font-medium">{ov.successfulRequestsToday} ok</span>
+                <span className={ov.failedRequestsToday > 0 ? 'text-red-700 font-medium' : ''}>{ov.failedRequestsToday} failed</span>
+                <span>{ov.currentlyActiveRequests} active</span>
+              </div>
+            </div>
+
+            {/* 4. Monthly Budget (Financial Hard Cap) */}
+            <div className="rounded-2xl p-5 bg-[#FFFCF5] border border-[#E5DED1] shadow-2xs flex flex-col justify-between gap-2">
+              <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[#777064]">
+                <span>Monthly Budget Guard</span>
+                <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${budgetToneClass}`}>
+                  {budgetStatusLabel}
+                </span>
+              </div>
+              <div className="text-2xl font-bold text-[#292720] tracking-tight">
+                ₹{budgetRemainingInr.toFixed(2)}{' '}
+                <span className="text-xs font-medium text-[#777064]">left of ₹{MONTHLY_HARD_STOP_INR}</span>
+              </div>
+              <div className="space-y-1.5 pt-1 border-t border-[#E5DED1]">
+                <div className="h-1.5 w-full rounded-full bg-[#EFE9DC] overflow-hidden">
+                  <div
+                    className={`h-full rounded-full transition-all ${
+                      budgetPct >= 90 ? 'bg-red-600' : budgetPct >= 75 ? 'bg-amber-500' : 'bg-[#9C7D47]'
+                    }`}
+                    style={{ width: `${Math.max(2, budgetPct)}%` }}
+                  />
+                </div>
+                <div className="text-[10px] text-[#777064] flex items-center justify-between">
+                  <span>Used: ₹{monthSpendInr.toFixed(2)} ({budgetPct.toFixed(1)}%)</span>
+                  <span>₹{MONTHLY_RESERVE_INR} reserve / ₹{MONTHLY_TARGET_INR}</span>
+                </div>
+              </div>
+            </div>
+
+            {/* 5. Average Response Time */}
+            <div className="rounded-2xl p-5 bg-[#FFFCF5] border border-[#E5DED1] shadow-2xs flex flex-col justify-between gap-2">
+              <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[#777064]">
+                <span>Average Response Time</span>
+                <Clock className="h-4 w-4 text-[#9C7D47]" />
+              </div>
+              <div className="text-2xl font-bold text-[#292720] tracking-tight">
+                {ov.avgResponseTimeMsToday != null ? `${ov.avgResponseTimeMsToday.toLocaleString()} ms` : 'N/A'}
+              </div>
+              <div className="text-[11px] text-[#777064] flex items-center justify-between pt-1 border-t border-[#E5DED1]">
+                <span>Mean provider latency today</span>
+                <span>{ov.quotaErrors429Today} HTTP 429</span>
+              </div>
+            </div>
+
+            {/* 6. Provider Health */}
+            <div className="rounded-2xl p-5 bg-[#FFFCF5] border border-[#E5DED1] shadow-2xs flex flex-col justify-between gap-2">
+              <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[#777064]">
+                <span>Provider Health</span>
+                <ShieldCheck className="h-4 w-4 text-[#9C7D47]" />
+              </div>
+              <div className="text-2xl font-bold text-[#292720] tracking-tight">
+                {providerHealthCounts.total > 0
+                  ? `${providerHealthCounts.healthy} / ${providerHealthCounts.total} Healthy`
+                  : 'N/A'}
+              </div>
+              <div className="text-[11px] text-[#777064] flex items-center gap-x-3 pt-1 border-t border-[#E5DED1]">
+                <span className="text-emerald-700 font-medium">{providerHealthCounts.healthy} healthy</span>
+                <span className={providerHealthCounts.degraded > 0 ? 'text-amber-700 font-medium' : ''}>
+                  {providerHealthCounts.degraded} degraded
+                </span>
+                <span className={providerHealthCounts.failed > 0 ? 'text-red-700 font-medium' : ''}>
+                  {providerHealthCounts.failed} failed
+                </span>
+              </div>
+            </div>
+          </div>
+
+          {/* Primary Usage Chart + Model/Feature/Plan Breakdown */}
+          <UsageChartsPanel
+            timeSeries={snapshot.timeSeries}
+            byModel={snapshot.byModel}
+            byFeature={snapshot.byFeature}
+            byPlan={snapshot.byPlan}
+            showInr={showInr}
+          />
+        </div>
+      )}
+
+      {/* TAB 2: BUDGETS (Financial Budget Guard + Token Budgets Separated) */}
+      {activeTab === 'budgets' && (
+        <div className="space-y-6">
+          <div className="bg-[#FFFCF5] border border-[#E5DED1] rounded-2xl p-5 shadow-2xs space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E5DED1] pb-3">
+              <div>
+                <h2 className="text-sm font-bold text-[#292720]">
+                  Financial Monthly Budget Guard (INR)
+                </h2>
+                <p className="text-xs text-[#777064]">
+                  Tracked separately from token quotas. Hard stop pauses non-essential AI operations at ₹{MONTHLY_HARD_STOP_INR}, reserving ₹{MONTHLY_RESERVE_INR} for GST/FX variance inside ₹{MONTHLY_TARGET_INR}.
+                </p>
+              </div>
+              <span className={`px-2.5 py-1 rounded-full text-xs font-bold border ${budgetToneClass}`}>
+                {budgetStatusLabel}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3 text-xs">
+              <div className="p-3.5 rounded-xl bg-[#FAF6EE] border border-[#E5DED1]">
+                <div className="text-[10px] font-bold uppercase text-[#777064]">Target Budget</div>
+                <div className="text-lg font-bold text-[#292720] mt-0.5">₹{MONTHLY_TARGET_INR.toFixed(2)}</div>
+                <div className="text-[10px] text-[#777064]">Monthly ceiling</div>
+              </div>
+              <div className="p-3.5 rounded-xl bg-[#FAF6EE] border border-[#E5DED1]">
+                <div className="text-[10px] font-bold uppercase text-[#777064]">App Hard Stop</div>
+                <div className="text-lg font-bold text-[#292720] mt-0.5">₹{MONTHLY_HARD_STOP_INR.toFixed(2)}</div>
+                <div className="text-[10px] text-[#777064]">₹{MONTHLY_RESERVE_INR} reserve buffered</div>
+              </div>
+              <div className="p-3.5 rounded-xl bg-[#FAF6EE] border border-[#E5DED1]">
+                <div className="text-[10px] font-bold uppercase text-[#777064]">Consumed (Est.)</div>
+                <div className="text-lg font-bold text-[#292720] mt-0.5">₹{monthSpendInr.toFixed(2)}</div>
+                <div className="text-[10px] text-[#777064]">{formatUsd(ov.estimatedCostMonthUsd)}</div>
+              </div>
+              <div className="p-3.5 rounded-xl bg-[#FAF6EE] border border-[#E5DED1]">
+                <div className="text-[10px] font-bold uppercase text-[#777064]">Remaining Before Stop</div>
+                <div className="text-lg font-bold text-[#292720] mt-0.5">₹{budgetRemainingInr.toFixed(2)}</div>
+                <div className="text-[10px] text-[#777064]">{budgetPct.toFixed(1)}% utilized</div>
+              </div>
+            </div>
+          </div>
+
+          <TokenBudgetCenter
+            data={commandCenter.tokenBudgets}
+            onUpdated={handleFullRefresh}
+          />
+        </div>
+      )}
+
+      {/* TAB 3: USAGE ANALYTICS */}
+      {activeTab === 'usage_analytics' && (
+        <div className="space-y-4">
+          <div className="bg-[#FFFCF5] border border-[#E5DED1] rounded-2xl p-4 flex flex-wrap items-center gap-3 text-xs">
+            <span className="font-semibold text-[#292720]">Refine Analytics:</span>
             <select
               value={planFilter}
               onChange={(e) => setPlanFilter(e.target.value)}
@@ -548,18 +754,6 @@ export function AiUsageDashboard({
               <option value="pro">Pro</option>
               <option value="elite">Elite</option>
             </select>
-
-            <select
-              value={providerFilter}
-              onChange={(e) => setProviderFilter(e.target.value)}
-              className="rounded-xl border border-[#E5DED1] bg-[#FAF6EE] px-2.5 py-1.5 font-semibold text-[#292720]"
-            >
-              <option value="all">All Providers</option>
-              <option value="gemini">Gemini</option>
-              <option value="nvidia">NVIDIA NIM</option>
-              <option value="deepgram">Deepgram</option>
-            </select>
-
             <select
               value={featureFilter}
               onChange={(e) => setFeatureFilter(e.target.value)}
@@ -571,52 +765,16 @@ export function AiUsageDashboard({
               <option value="semantic_search_embedding">Semantic Search Embedding</option>
               <option value="semantic_indexing_embedding">Vector Indexing Embedding</option>
               <option value="pdf_ocr_extraction">PDF Vision OCR</option>
-              <option value="pdf_ocr_bisection">PDF Bisection OCR</option>
-              <option value="document_metadata_synthesis">Metadata Synthesis</option>
-              <option value="image_ocr_analysis">Image Vision OCR</option>
+              <option value="pdf_metadata_synthesis">Metadata Synthesis</option>
+              <option value="hierarchical_summary_quick">Quick Summary</option>
+              <option value="hierarchical_summary_detailed">Detailed Summary</option>
+              <option value="hierarchical_summary_chapter">Chapter Summary</option>
+              <option value="hierarchical_summary_topic">Topic Explanation</option>
               <option value="audio_stt">Voice STT</option>
               <option value="audio_tts">Voice TTS</option>
             </select>
           </div>
-        </div>
-      </div>
 
-      {/* Prominent Live Token Budget & Consumption Center */}
-      <TokenBudgetCenter
-        data={commandCenter.tokenBudgets}
-        onUpdated={handleFullRefresh}
-      />
-
-      {/* Section A: Live Overview KPI Grid */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6 gap-3">
-        {kpiCards.map((c) => (
-          <div
-            key={c.label}
-            className={`rounded-2xl p-4 border shadow-2xs space-y-1 ${
-              c.danger
-                ? 'bg-red-50/70 border-red-200'
-                : c.accent
-                  ? 'bg-[#FFFCF5] border-[#9C7D47]/40'
-                  : 'bg-[#FFFCF5] border-[#E5DED1]'
-            }`}
-          >
-            <div className="text-[10px] font-bold uppercase tracking-wider text-[#777064] flex items-center justify-between gap-1">
-              <span className="truncate">{c.label}</span>
-              {c.pulse && (
-                <Zap className="h-3 w-3 text-[#10B981] animate-pulse shrink-0" />
-              )}
-            </div>
-            <div className="text-xl font-extrabold text-[#292720] tracking-tight">
-              {c.value}
-            </div>
-            <div className="text-[10px] text-[#777064] truncate">{c.sub}</div>
-          </div>
-        ))}
-      </div>
-
-      {/* Tab Content */}
-      {activeTab === 'overview' && (
-        <div className="space-y-6">
           <UsageChartsPanel
             timeSeries={snapshot.timeSeries}
             byModel={snapshot.byModel}
@@ -624,66 +782,38 @@ export function AiUsageDashboard({
             byPlan={snapshot.byPlan}
             showInr={showInr}
           />
-
-          {/* Compact Live Pulse Preview */}
-          <div className="bg-[#FFFCF5] border border-[#E5DED1] rounded-2xl p-5 shadow-2xs space-y-3">
-            <div className="flex items-center justify-between border-b border-[#E5DED1] pb-2.5">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-[#292720] flex items-center gap-2">
-                <Activity className="h-4 w-4 text-[#10B981]" />
-                Recent Live AI Operations ({liveFeed.length})
-              </h3>
-              <button
-                type="button"
-                onClick={() => setActiveTab('health_alerts')}
-                className="text-xs font-bold text-[#9C7D47] hover:underline flex items-center gap-1"
-              >
-                <Sparkles className="h-3.5 w-3.5" /> Open Full Activity Feed & Provider Health
-              </button>
-            </div>
-            {liveFeed.length === 0 ? (
-              <p className="text-xs text-[#777064] py-4 text-center">
-                No AI telemetry events recorded yet. Events stream here live without refreshing.
-              </p>
-            ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                {liveFeed.slice(0, 6).map((ev) => (
-                  <div
-                    key={`${ev.id}-${ev.requestStatus}`}
-                    className="p-3 rounded-xl bg-[#FAF6EE] border border-[#E5DED1] text-xs flex items-center justify-between gap-2"
-                  >
-                    <div className="min-w-0">
-                      <div className="font-bold text-[#292720] truncate">
-                        {formatFeatureLabel(ev.feature)}
-                      </div>
-                      <div className="text-[10px] text-[#777064] truncate">
-                        {ev.userEmail} • {ev.actualModel}
-                      </div>
-                    </div>
-                    <div className="text-right shrink-0">
-                      <span
-                        className={`px-1.5 py-0.5 rounded-full text-[9px] font-bold uppercase ${
-                          ev.requestStatus === 'completed'
-                            ? 'bg-emerald-100 text-emerald-700'
-                            : ev.requestStatus === 'active'
-                              ? 'bg-amber-100 text-amber-800'
-                              : 'bg-red-100 text-red-700'
-                        }`}
-                      >
-                        {ev.requestStatus}
-                      </span>
-                      <div className="text-[10px] font-semibold text-[#292720] mt-0.5">
-                        {ev.totalTokens != null ? `${formatCompactTokens(ev.totalTokens)} tok` : formatShortTime(ev.createdAt)}
-                      </div>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
         </div>
       )}
 
-      {activeTab === 'users_limits' && (
+      {/* TAB 4: MODELS & PROVIDERS */}
+      {activeTab === 'models_providers' && (
+        <div className="space-y-6">
+          <ProviderCommandPanel
+            providers={commandCenter.providers}
+            fallbackChains={commandCenter.fallbackChains}
+            totalFallbackChains={commandCenter.totalFallbackChains}
+          />
+          <ModelAllocationPanel
+            range={range}
+            providerFilter={providerFilter}
+            featureFilter={featureFilter}
+            showInr={showInr}
+            refreshToken={refreshTick}
+            onUpdated={handleFullRefresh}
+          />
+        </div>
+      )}
+
+      {/* TAB 5: DOCUMENTS (Document Cost Intelligence) */}
+      {activeTab === 'documents' && (
+        <CommandCenterInsightsPanel
+          snapshot={commandCenter}
+          showInr={showInr}
+        />
+      )}
+
+      {/* TAB 6: USERS & PLANS */}
+      {activeTab === 'users_plans' && (
         <div className="space-y-6">
           <UsersConsumptionPanel
             users={usersData.users}
@@ -711,58 +841,32 @@ export function AiUsageDashboard({
             mode="plan_limits"
             onUpdated={handleFullRefresh}
           />
-        </div>
-      )}
-
-      {activeTab === 'leaderboards_finance' && (
-        <FinanceAndLimitsPanel
-          snapshot={snapshot}
-          showInr={showInr}
-          mode="leaderboards_finance"
-          onUpdated={handleFullRefresh}
-        />
-      )}
-
-      {activeTab === 'model_allocations' && (
-        <ModelAllocationPanel
-          range={range}
-          providerFilter={providerFilter}
-          featureFilter={featureFilter}
-          showInr={showInr}
-          refreshToken={refreshTick}
-          onUpdated={handleFullRefresh}
-        />
-      )}
-
-      {activeTab === 'providers' && (
-        <ProviderCommandPanel
-          providers={commandCenter.providers}
-          fallbackChains={commandCenter.fallbackChains}
-          totalFallbackChains={commandCenter.totalFallbackChains}
-        />
-      )}
-
-      {activeTab === 'insights' && (
-        <CommandCenterInsightsPanel
-          snapshot={commandCenter}
-          showInr={showInr}
-        />
-      )}
-
-      {activeTab === 'health_alerts' && (
-        <div className="space-y-6">
-          <OperationsExplorerPanel
-            range={range}
-            providerFilter={providerFilter}
-            featureFilter={featureFilter}
-            refreshToken={refreshTick}
-          />
-          <HealthFeedAlertsPanel
+          <FinanceAndLimitsPanel
             snapshot={snapshot}
-            liveEvents={liveFeed}
+            showInr={showInr}
+            mode="leaderboards_finance"
             onUpdated={handleFullRefresh}
           />
         </div>
+      )}
+
+      {/* TAB 7: OPERATIONS & ALERTS */}
+      {activeTab === 'operations_alerts' && (
+        <HealthFeedAlertsPanel
+          snapshot={snapshot}
+          liveEvents={liveFeed}
+          onUpdated={handleFullRefresh}
+        />
+      )}
+
+      {/* TAB 8: ACTIVITY (Full Searchable, Paginated Feed) */}
+      {activeTab === 'activity' && (
+        <OperationsExplorerPanel
+          range={range}
+          providerFilter={providerFilter}
+          featureFilter={featureFilter}
+          refreshToken={refreshTick}
+        />
       )}
 
       <UserDetailDrawer

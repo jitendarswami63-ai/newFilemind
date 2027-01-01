@@ -6,7 +6,12 @@ import dynamic from 'next/dynamic'
 import { StatusBadge } from './StatusBadge'
 import type { DocumentItem } from '@/types'
 import { formatDate, formatFileSize } from '@/lib/utils'
-import { ArrowUpRight, Trash2, Loader2, Zap, Lock, Share2, RotateCcw } from 'lucide-react'
+import { ArrowUpRight, Trash2, Loader2, Zap, Lock, Share2, RotateCcw, MoreVertical } from 'lucide-react'
+import {
+  HoldToConfirmButton,
+  LiquidHeartButton,
+  OriginAwareMenu,
+} from '@/components/ui/MotionPrimitives'
 import { prefetchSignedUrl } from '@/lib/viewer/signed-url-cache'
 import { getFileIconForFilename } from '@/lib/files/file-icons'
 import { isExtractionStalledForUi } from '@/lib/ai/extraction-budget'
@@ -33,6 +38,8 @@ export const DocumentCard = React.memo(function DocumentCard({
   const [deleting, setDeleting] = useState(false)
   const [retrying, setRetrying] = useState(false)
   const [showShareModal, setShowShareModal] = useState(false)
+  const [tilt, setTilt] = useState<{ rx: number; ry: number } | null>(null)
+  const cardRef = useRef<HTMLAnchorElement>(null)
   const hoverTimerRef = useRef<NodeJS.Timeout | null>(null)
 
   const handleMouseEnter = useCallback(() => {
@@ -42,19 +49,32 @@ export const DocumentCard = React.memo(function DocumentCard({
     }, 250)
   }, [document.id, document.storage_path, document.is_locked])
 
+  const handleMouseMove = useCallback((e: React.MouseEvent<HTMLAnchorElement>) => {
+    if (
+      typeof window === 'undefined' ||
+      !window.matchMedia?.('(hover: hover) and (pointer: fine)').matches ||
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ||
+      !cardRef.current
+    ) {
+      return
+    }
+    const rect = cardRef.current.getBoundingClientRect()
+    const px = (e.clientX - rect.left) / rect.width - 0.5
+    const py = (e.clientY - rect.top) / rect.height - 0.5
+    // Very subtle tilt range (±2.5 deg)
+    setTilt({ rx: -py * 5, ry: px * 5 })
+  }, [])
+
   const handleMouseLeave = useCallback(() => {
+    setTilt(null)
     if (hoverTimerRef.current) {
       clearTimeout(hoverTimerRef.current)
       hoverTimerRef.current = null
     }
   }, [])
 
-  const handleDelete = async (e: React.MouseEvent) => {
-    e.preventDefault()
-    e.stopPropagation()
-
-    if (!confirm(`Delete "${document.filename}" permanently?`)) return
-
+  const performDelete = async () => {
+    if (deleting) return
     setDeleting(true)
     try {
       const res = await fetch(`/api/documents/${document.id}`, {
@@ -141,10 +161,19 @@ export const DocumentCard = React.memo(function DocumentCard({
 
   return (
     <Link
+      ref={cardRef}
       href={`/documents/${document.id}`}
       onMouseEnter={handleMouseEnter}
+      onMouseMove={handleMouseMove}
       onMouseLeave={handleMouseLeave}
-      className="group relative h-full flex flex-col justify-between rounded-2xl p-5 bg-[#FFFCF5] border border-[#E5DED1] hover:border-[#C5A878] hover:shadow-sm transition-all duration-200 overflow-hidden shadow-2xs"
+      style={
+        tilt
+          ? {
+              transform: `perspective(900px) rotateX(${tilt.rx.toFixed(2)}deg) rotateY(${tilt.ry.toFixed(2)}deg) translateZ(0)`,
+            }
+          : undefined
+      }
+      className="group relative h-full flex flex-col justify-between rounded-2xl p-5 bg-[#FFFCF5] border border-[#E5DED1] hover:border-[#C5A878] hover:shadow-md transition-all duration-200 ease-out will-change-transform shadow-2xs"
     >
       <div>
         <div className="flex items-start justify-between gap-2 mb-3.5">
@@ -187,32 +216,60 @@ export const DocumentCard = React.memo(function DocumentCard({
               </button>
             )}
 
-            <button
-              onClick={(e) => {
-                e.preventDefault()
-                e.stopPropagation()
-                setShowShareModal(true)
-              }}
-              className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1.5 rounded-lg text-[#777064] hover:text-[#9C7D47] hover:bg-[#FAF5EC] transition-colors cursor-pointer"
-              title="Share document"
-              aria-label="Share document"
-            >
-              <Share2 className="h-3.5 w-3.5" />
-            </button>
+            <LiquidHeartButton documentId={document.id} />
 
-            <button
-              onClick={handleDelete}
-              disabled={deleting}
-              className="opacity-0 group-hover:opacity-100 focus:opacity-100 p-1.5 rounded-lg text-[#777064] hover:text-[#B91C1C] hover:bg-[#FDF2F2] transition-colors cursor-pointer"
-              title="Delete document"
-              aria-label="Delete document"
-            >
-              {deleting ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Trash2 className="h-3.5 w-3.5" />
+            <OriginAwareMenu
+              menuWidthPx={205}
+              trigger={({ onClick, ariaExpanded }) => (
+                <button
+                  type="button"
+                  onClick={onClick}
+                  aria-expanded={ariaExpanded}
+                  aria-haspopup="menu"
+                  aria-label="More document actions"
+                  className="p-1.5 rounded-lg text-[#777064] hover:text-[#292720] hover:bg-[#FAF5EC] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#C5A878]"
+                >
+                  <MoreVertical className="h-3.5 w-3.5" />
+                </button>
               )}
-            </button>
+            >
+              {(close) => (
+                <div className="flex flex-col gap-0.5">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={(e) => {
+                      e.preventDefault()
+                      e.stopPropagation()
+                      close()
+                      setShowShareModal(true)
+                    }}
+                    className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-xs font-medium text-[#292720] hover:bg-[#FAF5EC] hover:text-[#9C7D47] transition-colors cursor-pointer"
+                  >
+                    <Share2 className="h-3.5 w-3.5 text-[#9C7D47]" />
+                    <span>Share document</span>
+                  </button>
+
+                  <HoldToConfirmButton
+                    disabled={deleting}
+                    holdMs={900}
+                    label={`Hold to permanently delete ${document.filename}`}
+                    onConfirm={async () => {
+                      close()
+                      await performDelete()
+                    }}
+                    className="w-full px-2.5 py-2 rounded-lg text-xs font-medium text-[#B91C1C] hover:bg-[#FDF2F2] transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    {deleting ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin flex-shrink-0" />
+                    ) : (
+                      <Trash2 className="h-3.5 w-3.5 flex-shrink-0" />
+                    )}
+                    <span>{deleting ? 'Deleting…' : 'Hold to delete'}</span>
+                  </HoldToConfirmButton>
+                </div>
+              )}
+            </OriginAwareMenu>
           </div>
         </div>
 

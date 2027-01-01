@@ -180,6 +180,121 @@ html, body {
   animation: evidencePulse 1.4s ease-out 2;
 }
 
+/* ==========================================================================
+   FileMind Premium Micro-Interactions (GPU-only: transform & opacity)
+   ========================================================================== */
+
+@keyframes fmShimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+.fm-shimmer {
+  position: relative;
+  overflow: hidden;
+  background-color: #EFE9DC;
+}
+
+.fm-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 252, 245, 0.72) 50%,
+    transparent 100%
+  );
+  animation: fmShimmer 1.45s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+@keyframes fmFadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.fm-fade-up {
+  animation: fmFadeUp 0.28s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes fmMenuEnter {
+  from {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.fm-menu-enter {
+  animation: fmMenuEnter 0.16s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes fmHeartPop {
+  0% {
+    transform: scale(1);
+  }
+  35% {
+    transform: scale(1.32);
+  }
+  65% {
+    transform: scale(0.92);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.fm-heart-pop {
+  animation: fmHeartPop 0.38s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
+@keyframes fmIndeterminate {
+  0% {
+    transform: translateX(-100%) scaleX(0.45);
+  }
+  50% {
+    transform: translateX(0%) scaleX(0.65);
+  }
+  100% {
+    transform: translateX(100%) scaleX(0.45);
+  }
+}
+
+.fm-indeterminate {
+  animation: fmIndeterminate 1.25s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  transform-origin: left center;
+}
+
+@keyframes fmToggleSquash {
+  0% {
+    transform: scaleX(1) scaleY(1);
+  }
+  45% {
+    transform: scaleX(1.26) scaleY(0.84);
+  }
+  100% {
+    transform: scaleX(1) scaleY(1);
+  }
+}
+
+.fm-toggle-squash {
+  animation: fmToggleSquash 0.26s cubic-bezier(0.34, 1.56, 0.64, 1);
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

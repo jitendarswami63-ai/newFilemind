@@ -315,3 +315,157 @@ export async function getUserQuotaStatus(
     return null
   }
 }
+
+export type BudgetPolicyMode =
+  | 'normal'
+  | 'optimize'
+  | 'restrict'
+  | 'essential_only'
+  | 'exhausted'
+
+export interface GlobalMonthlyBudgetCheck {
+  allowed: boolean
+  spentInr: number
+  limitInr: number
+  remainingInr: number
+  percentUsed: number
+  thresholdReached: 0 | 70 | 85 | 95 | 100
+  mode: BudgetPolicyMode
+  code?: 'MONTHLY_BUDGET_REACHED'
+}
+
+export function resolveBudgetPolicyMode(percentUsed: number): {
+  thresholdReached: 0 | 70 | 85 | 95 | 100
+  mode: BudgetPolicyMode
+} {
+  if (percentUsed >= 100) return { thresholdReached: 100, mode: 'exhausted' }
+  if (percentUsed >= 95) return { thresholdReached: 95, mode: 'essential_only' }
+  if (percentUsed >= 85) return { thresholdReached: 85, mode: 'restrict' }
+  if (percentUsed >= 70) return { thresholdReached: 70, mode: 'optimize' }
+  return { thresholdReached: 0, mode: 'normal' }
+}
+
+export const MONTHLY_TARGET_BUDGET_INR = 200
+export const MONTHLY_BILLING_RESERVE_INR = 20
+export const MONTHLY_HARD_STOP_INR = 180
+
+export function getConfiguredMonthlyBudgetInr(): number {
+  const raw = process.env.MONTHLY_AI_BUDGET_INR
+  if (!raw) return MONTHLY_HARD_STOP_INR
+  const parsed = Number.parseFloat(raw)
+  if (!Number.isFinite(parsed) || parsed <= 0) return MONTHLY_HARD_STOP_INR
+  return Math.min(MONTHLY_TARGET_BUDGET_INR, parsed)
+}
+
+/**
+ * Checks total estimated INR AI spend in `ai_usage_events` for the current UTC calendar month
+ * against the strict hard cap (`MONTHLY_AI_BUDGET_INR`, default ₹200/month).
+ * Fails open safely only if the telemetry table/client is unavailable.
+ */
+export async function checkGlobalMonthlyBudget(): Promise<GlobalMonthlyBudgetCheck> {
+  const limitInr = getConfiguredMonthlyBudgetInr()
+  const admin = getTelemetryAdminClient()
+  if (!admin) {
+    return {
+      allowed: true,
+      spentInr: 0,
+      limitInr,
+      remainingInr: limitInr,
+      percentUsed: 0,
+      thresholdReached: 0,
+      mode: 'normal',
+    }
+  }
+
+  try {
+    const now = new Date()
+    const monthStartIso = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)).toISOString()
+    const { data, error } = await admin
+      .from('ai_usage_events')
+      .select('estimated_cost_inr')
+      .gte('created_at', monthStartIso)
+      .not('estimated_cost_inr', 'is', null)
+      .limit(5000)
+
+    if (error) {
+      if (!isMissingMigrationError(error)) {
+        console.warn('[AI Budget] Failed to query monthly spend:', error.message)
+      }
+      return {
+        allowed: true,
+        spentInr: 0,
+        limitInr,
+        remainingInr: limitInr,
+        percentUsed: 0,
+        thresholdReached: 0,
+        mode: 'normal',
+      }
+    }
+
+    const spentInr = Number(
+      (data || [])
+        .reduce((sum, r) => sum + Number((r as { estimated_cost_inr?: number | null }).estimated_cost_inr || 0), 0)
+        .toFixed(4)
+    )
+    const remainingInr = Number(Math.max(0, limitInr - spentInr).toFixed(4))
+    const percentUsed = Number(Math.min(999, (spentInr / limitInr) * 100).toFixed(1))
+    const { thresholdReached, mode } = resolveBudgetPolicyMode(percentUsed)
+    const monthKey = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}`
+
+    if (thresholdReached >= 70 && thresholdReached < 100) {
+      await upsertDeduplicatedAlert({
+        alertKey: `monthly_budget_threshold_${thresholdReached}:${monthKey}`,
+        alertType: 'monthly_budget_warning',
+        severity: thresholdReached >= 95 ? 'critical' : 'warning',
+        title: `Monthly AI budget at ${thresholdReached}% (₹${spentInr.toFixed(2)} / ₹${limitInr.toFixed(0)})`,
+        message:
+          thresholdReached >= 95
+            ? 'Essential operations only. Prefer local extraction, cached summaries, and NVIDIA NIM.'
+            : thresholdReached >= 85
+              ? 'Restricting non-essential paid AI calls to stay within the ₹200 monthly budget.'
+              : 'Cost optimization mode active: monitor embedding and fallback usage closely.',
+      }).catch(() => {})
+    }
+
+    if (spentInr >= limitInr) {
+      await upsertDeduplicatedAlert({
+        alertKey: `monthly_budget_exhausted:${monthKey}`,
+        alertType: 'monthly_budget_exhausted',
+        severity: 'critical',
+        title: `Monthly AI budget exhausted (₹${spentInr.toFixed(2)} / ₹${limitInr.toFixed(0)})`,
+        message: 'Non-essential paid AI operations have been paused gracefully to prevent exceeding the monthly INR cap.',
+      }).catch(() => {})
+
+      return {
+        allowed: false,
+        spentInr,
+        limitInr,
+        remainingInr: 0,
+        percentUsed,
+        thresholdReached: 100,
+        mode: 'exhausted',
+        code: 'MONTHLY_BUDGET_REACHED',
+      }
+    }
+
+    return {
+      allowed: true,
+      spentInr,
+      limitInr,
+      remainingInr,
+      percentUsed,
+      thresholdReached,
+      mode,
+    }
+  } catch {
+    return {
+      allowed: true,
+      spentInr: 0,
+      limitInr,
+      remainingInr: limitInr,
+      percentUsed: 0,
+      thresholdReached: 0,
+      mode: 'normal',
+    }
+  }
+}

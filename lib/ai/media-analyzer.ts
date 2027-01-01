@@ -1,4 +1,10 @@
 import { GoogleGenAI, Type } from '@google/genai'
+import {
+  MonthlyBudgetExceededError,
+  calculateActualCostInr,
+  estimateMaxRequestCostInr,
+  reserveMonthlySpending,
+} from './telemetry/spending-controller.ts'
 import type { DocumentMetadataResult } from './metadata-synthesizer'
 import type { TelemetryContext } from './providers/types.ts'
 import {
@@ -171,6 +177,32 @@ export async function analyzeVideoWithAI({
               isByok: Boolean(telemetry?.isByok),
             })
 
+            const estVideoInTokens = Math.max(2048, Math.ceil(prompt.length / 3.5) + 4096)
+            const videoBudget = await reserveMonthlySpending({
+              reservationId: `${requestId}:video:${attemptNumber}`,
+              provider: 'gemini',
+              model,
+              operation: telemetry?.feature || 'video_ai_analysis',
+              estimatedInr: estimateMaxRequestCostInr({
+                provider: 'gemini',
+                model,
+                inputTokens: estVideoInTokens,
+                outputTokens: 1536,
+              }),
+              isByok: Boolean(telemetry?.isByok),
+              userId: telemetry?.userId,
+              documentId: telemetry?.documentId,
+            })
+
+            if (!videoBudget.allowed) {
+              throw new MonthlyBudgetExceededError({
+                spentInr: videoBudget.confirmedInr,
+                reservedInr: videoBudget.reservedInr,
+                limitInr: videoBudget.limitInr,
+                estimatedInr: videoBudget.estimatedInr,
+              })
+            }
+
             try {
               const genPromise = geminiClient.models.generateContent({
                 model,
@@ -204,6 +236,14 @@ export async function analyzeVideoWithAI({
 
               const durationMs = Date.now() - attemptStart
               const usage = extractGeminiUsageMetadata(response, { operationType: 'generate' })
+              await videoBudget.reconcile(
+                calculateActualCostInr({
+                  provider: 'gemini',
+                  model,
+                  inputTokens: usage.inputTokens ?? estVideoInTokens,
+                  outputTokens: usage.outputTokens ?? Math.ceil((response?.text?.length || 0) / 4),
+                })
+              )
               const rawJson = response?.text?.trim()
 
               if (rawJson) {
@@ -229,6 +269,8 @@ export async function analyzeVideoWithAI({
                 break
               }
             } catch (err: unknown) {
+              await videoBudget.release()
+              if (err instanceof MonthlyBudgetExceededError) throw err
               const durationMs = Date.now() - attemptStart
               const classified = classifyProviderError(err)
               await recordAiAttempt({

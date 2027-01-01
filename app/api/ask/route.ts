@@ -4,7 +4,7 @@ import { askAiQuestion, sanitizeAskAiError } from '@/lib/ai/ask-ai'
 import { verifyVaultAccess } from '@/lib/auth/vault-mfa'
 import { hasActiveBiometricLease } from '@/lib/auth/webauthn'
 import { getServerUserEntitlements } from '@/lib/subscription/plan-server'
-import { reconcileUserAiQuota, reserveUserAiQuota } from '@/lib/ai/telemetry/quota'
+import { checkGlobalMonthlyBudget, reconcileUserAiQuota, reserveUserAiQuota } from '@/lib/ai/telemetry/quota'
 import { createTelemetryRequestId } from '@/lib/ai/telemetry/recorder'
 import { isSameOrigin } from '@/lib/validation/origin'
 import { enforceRateLimit, rateLimitErrorResponse } from '@/lib/security/rate-limit'
@@ -348,6 +348,19 @@ export async function POST(request: NextRequest) {
     }
 
     const byokApiKey = await getUserByokKey(user.id)
+
+    if (!byokApiKey) {
+      const budget = await checkGlobalMonthlyBudget()
+      if (!budget.allowed) {
+        return NextResponse.json(
+          {
+            error: 'Ask AI is temporarily paused because the monthly AI budget limit has been reached. Please try again next billing cycle or add your own Gemini API key in Settings.',
+            code: 'MONTHLY_BUDGET_REACHED',
+          },
+          { status: 429 }
+        )
+      }
+    }
 
     const isStrictFreeByok = !entitlements.isPaidPlan && Boolean(byokApiKey)
     const requestId = createTelemetryRequestId()

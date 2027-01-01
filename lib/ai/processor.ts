@@ -1,5 +1,11 @@
 import 'server-only'
 import { GoogleGenAI, FileState, Type } from '@google/genai'
+import {
+  MonthlyBudgetExceededError,
+  calculateActualCostInr,
+  estimateMaxRequestCostInr,
+  reserveMonthlySpending,
+} from './telemetry/spending-controller.ts'
 import crypto from 'crypto'
 import type { PDFDocument } from 'pdf-lib'
 import {
@@ -290,6 +296,32 @@ async function extractStructuredDataWithGemini({
         isByok: Boolean(telemetry?.isByok),
       })
 
+      const estOcrInTokens = Math.max(2048, Math.ceil(effectivePrompt.length / 3.5) + 4096)
+      const ocrBudget = await reserveMonthlySpending({
+        reservationId: `${segmentRequestId}:ocr:${attemptNumber}`,
+        provider: 'gemini',
+        model: modelName,
+        operation: segmentFeature,
+        estimatedInr: estimateMaxRequestCostInr({
+          provider: 'gemini',
+          model: modelName,
+          inputTokens: estOcrInTokens,
+          outputTokens: 2048,
+        }),
+        isByok: Boolean(telemetry?.isByok),
+        userId: telemetry?.userId,
+        documentId,
+      })
+
+      if (!ocrBudget.allowed) {
+        throw new MonthlyBudgetExceededError({
+          spentInr: ocrBudget.confirmedInr,
+          reservedInr: ocrBudget.reservedInr,
+          limitInr: ocrBudget.limitInr,
+          estimatedInr: ocrBudget.estimatedInr,
+        })
+      }
+
       try {
         console.log(
           `[DocumentAI] docId=${documentId} stage=generate attempt=${activeAttempt} model=${modelName} reqAttempt=${attemptNumber} status=started`
@@ -332,6 +364,14 @@ async function extractStructuredDataWithGemini({
 
         const durationMs = Date.now() - genStartedAt
         const usage = extractGeminiUsageMetadata(callResponse, { operationType: 'generate' })
+        await ocrBudget.reconcile(
+          calculateActualCostInr({
+            provider: 'gemini',
+            model: modelName,
+            inputTokens: usage.inputTokens ?? estOcrInTokens,
+            outputTokens: usage.outputTokens ?? Math.ceil((callResponse?.text?.length || 0) / 4),
+          })
+        )
         const finishReason = extractGeminiFinishReason(callResponse)
 
         if (callResponse && callResponse.text) {
@@ -396,6 +436,8 @@ async function extractStructuredDataWithGemini({
 
         return { response: callResponse, finishReason, errorSummary }
       } catch (genErr: unknown) {
+        await ocrBudget.release()
+        if (genErr instanceof MonthlyBudgetExceededError) throw genErr
         const durationMs = Date.now() - genStartedAt
         const classified = classifyProviderError(genErr)
         await recordAiAttempt({
@@ -802,18 +844,18 @@ export async function processDocument(
 
   const SERVERLESS_TIMEOUT_MS = getExtractionTimeoutMs()
   const wallTimeCutoffMs = Math.floor(SERVERLESS_TIMEOUT_MS * EXTRACTION_WALL_TIME_CUTOFF_RATIO)
+  const abortController = new AbortController()
   let timeoutTimer: NodeJS.Timeout | null = null
   let savedPagesCount = 0
   const timeoutPromise = new Promise<boolean>((_, reject) => {
-    timeoutTimer = setTimeout(
-      () =>
-        reject(
-          new Error(
-            `Serverless processing timeout (${Math.round(SERVERLESS_TIMEOUT_MS / 1000)}s reached). Operation halted before container termination.`
-          )
-        ),
-      SERVERLESS_TIMEOUT_MS
-    )
+    timeoutTimer = setTimeout(() => {
+      abortController.abort()
+      reject(
+        new Error(
+          `Serverless processing timeout (${Math.round(SERVERLESS_TIMEOUT_MS / 1000)}s reached). Operation halted before container termination.`
+        )
+      )
+    }, SERVERLESS_TIMEOUT_MS)
   })
 
   const runStartedAt = Date.now()
@@ -841,6 +883,10 @@ export async function processDocument(
         (doc.storage_provider as StorageProvider | null) || undefined
       )
       console.log(`[DocumentAI] docId=${documentId} stage=download attempt=${activeAttempt} status=completed`)
+      if (abortController.signal.aborted) {
+        console.warn(`[DocumentAI] docId=${documentId} stage=download status=aborted_after_timeout`)
+        return false
+      }
 
     let canonicalBuffer = pdfBuffer
     let currentStoragePath = storagePath
@@ -975,6 +1021,10 @@ export async function processDocument(
     if (alreadyCompletedPages.size < validatedPageCount && !isResumingScannedSegments) {
       console.log(`[DocumentAI] docId=${documentId} stage=native_extract attempt=${activeAttempt} status=started`)
       const nativeResult = await extractNativePdfText(canonicalBuffer)
+      if (abortController.signal.aborted) {
+        console.warn(`[DocumentAI] docId=${documentId} stage=native_extract status=aborted_after_timeout`)
+        return false
+      }
       console.log(
         `[DocumentAI] docId=${documentId} stage=native_extract attempt=${activeAttempt} status=completed isDigital=${nativeResult.isDigital} pages=${nativeResult.pages.length} nonBlankPages=${nativeResult.nonBlankPagesCount} totalChars=${nativeResult.totalCharacters}`
       )
@@ -994,6 +1044,10 @@ export async function processDocument(
 
         const BATCH_SIZE = 400
         for (let i = 0; i < missingPages.length; i += BATCH_SIZE) {
+          if (abortController.signal.aborted) {
+            console.warn(`[DocumentAI] docId=${documentId} stage=checkpoint status=aborted_after_timeout saved=${savedPagesCount}`)
+            return false
+          }
           const pageBatch = missingPages.slice(i, i + BATCH_SIZE)
           await saveSegmentPagesCheckpoint({
             documentId,
@@ -1006,6 +1060,11 @@ export async function processDocument(
             alreadyCompletedPages.add(p.page_number)
           }
           savedPagesCount = alreadyCompletedPages.size
+        }
+
+        if (abortController.signal.aborted) {
+          console.warn(`[DocumentAI] docId=${documentId} stage=metadata_synthesis status=aborted_after_timeout`)
+          return false
         }
 
         const candidateModels = getOrderedGeminiCandidateModels()
@@ -1287,6 +1346,7 @@ export async function processDocument(
     return false
   } finally {
     if (timeoutTimer) clearTimeout(timeoutTimer)
+    abortController.abort()
     if (telemetryTotals.tokens > 0 || telemetryTotals.costUsd > 0) {
       await reconcileUserAiQuota({
         userId: authoritativeUserId,

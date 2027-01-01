@@ -12,7 +12,7 @@ import {
 import { isSameOrigin } from '@/lib/validation/origin'
 import { verifyVaultAccess } from '@/lib/auth/vault-mfa'
 import { getServerUserEntitlements } from '@/lib/subscription/plan-server'
-import { reconcileUserAiQuota, reserveUserAiQuota } from '@/lib/ai/telemetry/quota'
+import { checkGlobalMonthlyBudget, reconcileUserAiQuota, reserveUserAiQuota } from '@/lib/ai/telemetry/quota'
 import { invalidateUserSearchCache } from '@/lib/search/search-cache'
 
 export const dynamic = 'force-dynamic'
@@ -112,6 +112,19 @@ export async function POST(
 
   const byokApiKey = await getUserByokKey(user.id)
   const isStrictFreeByok = !entitlements.isPaidPlan && Boolean(byokApiKey)
+
+  if (!byokApiKey) {
+    const budget = await checkGlobalMonthlyBudget()
+    if (!budget.allowed) {
+      return NextResponse.json(
+        {
+          error: 'Semantic indexing is temporarily paused because the monthly AI budget limit has been reached. Text extraction and keyword search remain available.',
+          code: 'MONTHLY_BUDGET_REACHED',
+        },
+        { status: 429 }
+      )
+    }
+  }
 
   const reservation = await reserveUserAiQuota({
     userId: user.id,

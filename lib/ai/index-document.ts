@@ -36,24 +36,39 @@ import {
   LOCAL_INDEXING_WALL_TIME_MS,
 } from './indexing-budget'
 import { broadcastJobStatusChange } from './telemetry/recorder'
-import { reconcileUserAiQuota } from './telemetry/quota'
+import { checkGlobalMonthlyBudget, reconcileUserAiQuota } from './telemetry/quota'
 import { getServerUserTier } from '@/lib/subscription/plan-server'
 import { invalidateUserSearchCache } from '@/lib/search/search-cache'
 import { getUserByokKey } from '@/lib/security/byok-store'
 import type { BillingTier, TelemetryContext } from './providers/types'
 
-const GEMINI_WAVE_TOKEN_BUDGET = 28_000
+function parseBoundedIntEnv(name: string, fallback: number, min: number, max: number): number {
+  const raw = process.env[name]
+  if (!raw) return fallback
+  const parsed = Number.parseInt(raw, 10)
+  if (!Number.isFinite(parsed)) return fallback
+  return Math.min(max, Math.max(min, parsed))
+}
+
+const GEMINI_WAVE_TOKEN_BUDGET = parseBoundedIntEnv('GEMINI_WAVE_TOKEN_BUDGET', 400_000, 10_000, 900_000)
 const NVIDIA_WAVE_TOKEN_BUDGET = 2_500_000
-const GEMINI_MICRO_BATCH_CHUNKS = 20
-const GEMINI_MICRO_BATCH_TOKENS = 12_000
+const GEMINI_MICRO_BATCH_CHUNKS = parseBoundedIntEnv('GEMINI_MICRO_BATCH_CHUNKS', 50, 5, 100)
+const GEMINI_MICRO_BATCH_TOKENS = parseBoundedIntEnv('GEMINI_MICRO_BATCH_TOKENS', 50_000, 4_000, 150_000)
 const NVIDIA_MICRO_BATCH_CHUNKS = 100
 const NVIDIA_MICRO_BATCH_TOKENS = 150_000
-const DEFAULT_WAVE_WALL_TIME_MS = 28_000
+const DEFAULT_WAVE_WALL_TIME_MS =
+  process.env.VERCEL === '1'
+    ? DEFAULT_VERCEL_INDEXING_WALL_TIME_MS
+    : LOCAL_INDEXING_WALL_TIME_MS
+
+// Lazy embedding cap for large PDFs: keeps 100% of pages searchable via PostgreSQL FTS (₹0),
+// and auto-embeds up to 120 chunks (~200 pages) on paid Gemini unless explicitly opted into full indexing.
+const AUTO_EMBED_MAX_CHUNKS = parseBoundedIntEnv('AUTO_EMBED_MAX_CHUNKS', 120, 20, 2_000)
 
 export async function indexDocument(
   documentId: string,
   apiKeyOverride?: string,
-  options?: { maxWallTimeMs?: number; triggerSource?: string; feature?: string }
+  options?: { maxWallTimeMs?: number; triggerSource?: string; feature?: string; fullIndex?: boolean }
 ): Promise<boolean> {
   const waveStartedAt = Date.now()
   const activeResolved = resolveEffectiveEmbeddingProvider(apiKeyOverride)
@@ -157,11 +172,81 @@ export async function indexDocument(
       }))
 
       const existingCheckpoints = await getEmbeddedChunkCheckpoints(documentId)
-      const pendingChunks = scopedChunks.filter((c) => {
+      let pendingChunks = scopedChunks.filter((c) => {
         const checkpoint = existingCheckpoints.get(c.chunk_index)
         return !checkpoint || checkpoint.content_hash !== c.content_hash
       })
       completedCount = scopedChunks.length - pendingChunks.length
+
+      // Same-user vector reuse: copy existing embeddings matching content_hash (model-scoped)
+      // to eliminate re-embedding cost (₹0.00) on duplicate/re-uploaded PDFs without breaking RLS.
+      if (pendingChunks.length > 0) {
+        const adminClient = getServiceRoleClient()
+        const reusableHashes = Array.from(new Set(pendingChunks.map((c) => c.content_hash)))
+        const cachedVectorsByHash = new Map<string, string>()
+
+        for (let hIdx = 0; hIdx < reusableHashes.length; hIdx += 100) {
+          const hashSlice = reusableHashes.slice(hIdx, hIdx + 100)
+          const { data: reusableRows } = await adminClient
+            .from('document_chunks')
+            .select('content_hash, embedding, documents!inner(user_id)')
+            .in('content_hash', hashSlice)
+            .eq('documents.user_id', authoritativeUserId)
+            .not('embedding', 'is', null)
+            .neq('document_id', documentId)
+            .limit(hashSlice.length * 2)
+
+          for (const row of reusableRows || []) {
+            const r = row as { content_hash?: string; embedding?: string | number[] | null }
+            if (r.content_hash && r.embedding && !cachedVectorsByHash.has(r.content_hash)) {
+              cachedVectorsByHash.set(
+                r.content_hash,
+                typeof r.embedding === 'string' ? r.embedding : JSON.stringify(r.embedding)
+              )
+            }
+          }
+        }
+
+        const reusedChunks = pendingChunks.filter((c) => cachedVectorsByHash.has(c.content_hash))
+        if (reusedChunks.length > 0) {
+          const reusedPayload: ChunkInsertPayload[] = reusedChunks.map((c) => ({
+            page_start: c.page_start,
+            page_end: c.page_end,
+            chunk_index: c.chunk_index,
+            content: c.content,
+            content_hash: c.content_hash,
+            embedding: cachedVectorsByHash.get(c.content_hash)!,
+            original_page_number: c.original_page_number ?? c.page_start,
+            original_page_index: c.original_page_index ?? Math.max(0, c.page_start - 1),
+            start_char_offset: c.start_char_offset ?? null,
+            end_char_offset: c.end_char_offset ?? null,
+            block_id: c.block_id ?? null,
+            source_locations: c.source_locations ?? [],
+            bounding_boxes: c.bounding_boxes ?? [],
+            extraction_method: c.extraction_method ?? null,
+          }))
+
+          for (let rIdx = 0; rIdx < reusedPayload.length; rIdx += 50) {
+            const saved = await saveEmbeddedChunkWave(
+              documentId,
+              authoritativeUserId,
+              token,
+              reusedPayload.slice(rIdx, rIdx + 50)
+            )
+            if (!saved) {
+              console.warn(`[DocumentIndex] docId=${documentId} stage=reuse_checkpoint status=stale_aborted`)
+              return false
+            }
+          }
+
+          const reusedSet = new Set(reusedChunks.map((c) => c.chunk_index))
+          pendingChunks = pendingChunks.filter((c) => !reusedSet.has(c.chunk_index))
+          completedCount += reusedChunks.length
+          console.log(
+            `[DocumentIndex] docId=${documentId} stage=vector_reuse reused=${reusedChunks.length} remaining=${pendingChunks.length}`
+          )
+        }
+      }
 
       if (pendingChunks.length === 0) {
         const finalized = await completeCheckpointedIndexing(documentId, authoritativeUserId, token, scopedChunks.length)
@@ -170,14 +255,39 @@ export async function indexDocument(
           return false
         }
         invalidateUserSearchCache(authoritativeUserId)
-        console.log(`[DocumentIndex] docId=${documentId} stage=finalize attempt=1 status=completed chunks=${scopedChunks.length} (from checkpoints)`)
+        console.log(`[DocumentIndex] docId=${documentId} stage=finalize attempt=1 status=completed chunks=${scopedChunks.length} (from checkpoints/reuse)`)
+        return true
+      }
+
+      // Hard monthly INR budget guardrail before making paid embedding API calls
+      if (!effectiveGeminiKey) {
+        const budget = await checkGlobalMonthlyBudget()
+        if (!budget.allowed) {
+          const budgetMsg = `Paused: Monthly AI budget reached (₹${budget.spentInr.toFixed(2)} / ₹${budget.limitInr.toFixed(0)}). Text extraction & keyword search remain active (${completedCount}/${chunks.length} chunks saved).`
+          await pauseIndexingForCooldown(documentId, authoritativeUserId, token, budgetMsg)
+          console.warn(`[DocumentIndex] docId=${documentId} stage=budget_pause spentInr=${budget.spentInr} limitInr=${budget.limitInr}`)
+          return true
+        }
+      }
+
+      // Lazy embedding cap for paid Gemini waves on large PDFs (> AUTO_EMBED_MAX_CHUNKS)
+      if (
+        !isNvidia &&
+        !effectiveGeminiKey &&
+        !options?.fullIndex &&
+        completedCount >= AUTO_EMBED_MAX_CHUNKS &&
+        pendingChunks.length > 0
+      ) {
+        const lazyMsg = `Initial vector index saved (${completedCount}/${chunks.length} chunks). Full document is searchable via Keyword Search & Ask AI. Click "Resume Now" to deep-index remaining chunks.`
+        await pauseIndexingForCooldown(documentId, authoritativeUserId, token, lazyMsg)
+        console.log(`[DocumentIndex] docId=${documentId} stage=lazy_embed_cap completed=${completedCount}/${chunks.length} cap=${AUTO_EMBED_MAX_CHUNKS}`)
         return true
       }
 
       const waveTokenBudget = isNvidia ? NVIDIA_WAVE_TOKEN_BUDGET : GEMINI_WAVE_TOKEN_BUDGET
       const microBatchChunks = isNvidia ? NVIDIA_MICRO_BATCH_CHUNKS : GEMINI_MICRO_BATCH_CHUNKS
       const microBatchTokens = isNvidia ? NVIDIA_MICRO_BATCH_TOKENS : GEMINI_MICRO_BATCH_TOKENS
-      const interBatchDelayMs = isNvidia ? 0 : 250
+      const interBatchDelayMs = isNvidia ? 0 : 100
 
       const planned = planTokenBudgetedBatches(pendingChunks, {
         maxChunksPerBatch: microBatchChunks,
@@ -202,6 +312,15 @@ export async function indexDocument(
 
       let adaptiveChunkLimit = microBatchChunks
       for (let bIdx = 0; bIdx < planned.batches.length; bIdx++) {
+        if (bIdx > 0 && !effectiveGeminiKey) {
+          const midWaveBudget = await checkGlobalMonthlyBudget()
+          if (!midWaveBudget.allowed) {
+            const budgetMsg = `Paused: Monthly AI budget reached (₹${midWaveBudget.spentInr.toFixed(2)} / ₹${midWaveBudget.limitInr.toFixed(0)}). Text extraction & keyword search remain active (${completedCount}/${chunks.length} chunks saved).`
+            await pauseIndexingForCooldown(documentId, authoritativeUserId, token, budgetMsg)
+            console.warn(`[DocumentIndex] docId=${documentId} stage=mid_wave_budget_pause spentInr=${midWaveBudget.spentInr} limitInr=${midWaveBudget.limitInr}`)
+            return true
+          }
+        }
         if (bIdx > 0 && Date.now() - waveStartedAt >= maxWallTimeMs) {
           const cooldownMsg = `Time-budgeted wave saved (${completedCount}/${chunks.length} chunks). Ready to resume next wave immediately.`
           await pauseIndexingForCooldown(documentId, authoritativeUserId, token, cooldownMsg)
@@ -265,9 +384,7 @@ export async function indexDocument(
       }
 
       if (completedCount < chunks.length) {
-        const pauseMsg = isNvidia
-          ? `Time-budgeted wave saved (${completedCount}/${chunks.length} chunks). Ready to resume next wave immediately.`
-          : `Partial vector index saved (${completedCount}/${chunks.length} chunks). Cooling down ~65s for Gemini 30k TPM limit before resuming.`
+        const pauseMsg = `Time-budgeted wave saved (${completedCount}/${chunks.length} chunks). Ready to resume next wave immediately.`
         await pauseIndexingForCooldown(documentId, authoritativeUserId, token, pauseMsg)
         console.log(`[DocumentIndex] docId=${documentId} stage=wave_pause completed=${completedCount}/${chunks.length}`)
         return true

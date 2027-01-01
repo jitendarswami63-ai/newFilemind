@@ -67,13 +67,16 @@ export function SubscriptionSettings({ initialUser }: SubscriptionSettingsProps)
   const remainingAiCount = entitlements?.remainingAiCount ?? monthlyAiAllowance
   const aiUsagePercent = entitlements?.aiUsagePercent ?? 0
 
-  const renewalDate = entitlements?.renewalDate
-    ? new Date(entitlements.renewalDate).toLocaleDateString('en-IN', {
-        day: 'numeric',
-        month: 'short',
-        year: 'numeric',
-      })
-    : null
+  const isLifetimeEntitlement = Boolean(entitlements?.isLifetime)
+  const isTimedGrant = entitlements?.entitlementSource === 'timed_grant'
+  const renewalDate =
+    !isLifetimeEntitlement && entitlements?.renewalDate
+      ? new Date(entitlements.renewalDate).toLocaleDateString('en-IN', {
+          day: 'numeric',
+          month: 'short',
+          year: 'numeric',
+        })
+      : null
 
   const billingHistory = Array.isArray(initialUser?.app_metadata?.billing_history)
     ? (initialUser.app_metadata.billing_history as PaymentItem[])
@@ -237,10 +240,15 @@ export function SubscriptionSettings({ initialUser }: SubscriptionSettingsProps)
           </div>
 
           <div className="flex items-center gap-2 self-start sm:self-auto">
-            {tier !== 'free' ? (
+            {isLifetimeEntitlement ? (
+              <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#1B1D21] border border-[#D4AF37]/40 text-xs font-semibold text-[#D4AF37]">
+                <Crown className="h-3.5 w-3.5" />
+                <span>Lifetime Access</span>
+              </span>
+            ) : tier !== 'free' ? (
               <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#EBF7EE] border border-[#C3E6CB] text-xs font-semibold text-[#1E7E34]">
                 <ShieldCheck className="h-3.5 w-3.5" />
-                <span>Active Subscription</span>
+                <span>{isTimedGrant ? 'Manual Grant Active' : 'Active Subscription'}</span>
               </span>
             ) : (
               <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-[#FAF5EC] border border-[#E5DED1] text-xs font-semibold text-[#777064]">
@@ -258,22 +266,34 @@ export function SubscriptionSettings({ initialUser }: SubscriptionSettingsProps)
               Current Plan
             </span>
             <div className="text-base font-extrabold text-[#292720]">
-              {activePlanConfig.name}
+              {isLifetimeEntitlement ? `Lifetime ${activePlanConfig.name.replace(' Intelligence', '')} Access` : activePlanConfig.name}
             </div>
             <p className="text-xs text-[#9C7D47] font-semibold">
-              {activePlanConfig.priceDisplay} {activePlanConfig.billingPeriod}
+              {isLifetimeEntitlement
+                ? 'Manual Administrative Grant'
+                : isTimedGrant
+                ? 'Administrative Grant'
+                : `${activePlanConfig.priceDisplay} ${activePlanConfig.billingPeriod}`}
             </p>
           </div>
 
           <div className="p-4 rounded-xl bg-[#F8F4EA] border border-[#E5DED1] space-y-1">
             <span className="block text-[11px] font-bold text-[#777064] uppercase tracking-wider">
-              Renewal Date
+              {isLifetimeEntitlement ? 'Entitlement Status' : isTimedGrant ? 'Grant Expiry' : 'Renewal Date'}
             </span>
             <div className="text-base font-extrabold text-[#292720]">
-              {renewalDate || (tier === 'free' ? 'No Expiry' : 'Active')}
+              {isLifetimeEntitlement
+                ? 'Lifetime Access'
+                : renewalDate || (tier === 'free' ? 'No Expiry' : 'Active')}
             </div>
             <p className="text-[11px] text-[#777064]">
-              {tier === 'free' ? 'Forever Free Tier' : 'Automatic monthly renewal'}
+              {isLifetimeEntitlement
+                ? 'No Expiry'
+                : tier === 'free'
+                ? 'Forever Free Tier'
+                : isTimedGrant
+                ? 'Temporary administrative access'
+                : 'Automatic monthly renewal'}
             </p>
           </div>
 

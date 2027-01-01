@@ -6,6 +6,12 @@ import {
   startAiAttempt,
 } from '../telemetry/recorder.ts'
 import {
+  MonthlyBudgetExceededError,
+  calculateActualCostInr,
+  estimateMaxRequestCostInr,
+  reserveMonthlySpending,
+} from '../telemetry/spending-controller.ts'
+import {
   classifyProviderError,
   extractGeminiUsageMetadata,
 } from '../telemetry/usage-extractors.ts'
@@ -126,6 +132,33 @@ export async function generateWithGemini(
         isByok,
       })
 
+      const estInputTokens = Math.ceil(((options.systemInstruction?.length || 0) + options.prompt.length) / 3.5) + 32
+      const estOutputTokens = Math.max(128, Math.min(options.maxTokens ?? 2048, 2048))
+      const budgetHandle = await reserveMonthlySpending({
+        reservationId: `${requestId}:gen:${attemptNumber}`,
+        provider: 'gemini',
+        model: modelName,
+        operation: feature,
+        estimatedInr: estimateMaxRequestCostInr({
+          provider: 'gemini',
+          model: modelName,
+          inputTokens: estInputTokens,
+          outputTokens: estOutputTokens,
+        }),
+        isByok,
+        userId: options.telemetry?.userId,
+        documentId: options.telemetry?.documentId,
+      })
+
+      if (!budgetHandle.allowed) {
+        throw new MonthlyBudgetExceededError({
+          spentInr: budgetHandle.confirmedInr,
+          reservedInr: budgetHandle.reservedInr,
+          limitInr: budgetHandle.limitInr,
+          estimatedInr: budgetHandle.estimatedInr,
+        })
+      }
+
       try {
         const genPromise = client.models.generateContent({
           model: modelName,
@@ -144,6 +177,15 @@ export async function generateWithGemini(
         const response = await Promise.race([genPromise, timeoutPromise])
         const latencyMs = Date.now() - startTime
         const usage = extractGeminiUsageMetadata(response, { operationType: 'generate' })
+
+        await budgetHandle.reconcile(
+          calculateActualCostInr({
+            provider: 'gemini',
+            model: modelName,
+            inputTokens: usage.inputTokens ?? estInputTokens,
+            outputTokens: usage.outputTokens ?? Math.ceil((response?.text?.length || 0) / 4),
+          })
+        )
 
         if (response && response.text) {
           const outcome = await recordAiAttempt({
@@ -201,6 +243,8 @@ export async function generateWithGemini(
           errorSummary: `Gemini model ${modelName} returned empty text payload.`,
         })
       } catch (err: unknown) {
+        await budgetHandle.release()
+        if (err instanceof MonthlyBudgetExceededError) throw err
         lastError = err
         const latencyMs = Date.now() - startTime
         const classified = classifyProviderError(err)

@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server'
+import { revalidatePath } from 'next/cache'
 import { verifyAdminApi } from '@/lib/admin/auth'
 import { isSameOrigin } from '@/lib/validation/origin'
 import {
@@ -65,6 +66,13 @@ export async function PUT(req: Request) {
       })
     } catch {}
 
+    try {
+      revalidatePath('/')
+      revalidatePath('/settings')
+      revalidatePath('/dashboard')
+      revalidatePath('/checkout')
+    } catch {}
+
     return NextResponse.json({
       success: true,
       message: 'Plans and pricing updated successfully. Changes are now live across the website and Razorpay checkout.',
@@ -98,6 +106,13 @@ export async function DELETE(req: Request) {
         reason: 'Reset subscription plans and pricing back to factory defaults',
         details: {},
       })
+    } catch {}
+
+    try {
+      revalidatePath('/')
+      revalidatePath('/settings')
+      revalidatePath('/dashboard')
+      revalidatePath('/checkout')
     } catch {}
 
     return NextResponse.json({
