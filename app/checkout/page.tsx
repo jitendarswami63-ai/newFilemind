@@ -40,9 +40,10 @@ export default async function CheckoutPage({ searchParams }: CheckoutPageProps) 
     redirect(`/login?next=${encodeURIComponent(targetUrl)}`)
   }
 
-  const currentTier = await getServerUserTier(user)
-
-  const liveConfig = await getLivePlanConfigs().catch(() => null)
+  const [currentTier, liveConfig] = await Promise.all([
+    getServerUserTier(user),
+    getLivePlanConfigs().catch(() => null),
+  ])
   const activePlans = liveConfig?.plans || PLAN_CONFIGS
   const activePacks = liveConfig?.storagePacks || STORAGE_PACKS
 
@@ -67,7 +68,7 @@ export default async function CheckoutPage({ searchParams }: CheckoutPageProps) 
 
   return (
     <div className="min-h-screen bg-[#FDFBF7] text-[#292720] flex flex-col selection:bg-[#9C7D47]/20 selection:text-[#292720]">
-      <Script src="https://checkout.razorpay.com/v1/checkout.js" strategy="lazyOnload" />
+      <Script src="https://checkout.razorpay.com/v1/checkout.js" strategy="afterInteractive" />
       <LandingNavbar user={user} />
 
       <main className="flex-1 max-w-4xl mx-auto px-4 sm:px-6 lg:px-8 py-12 sm:py-16 space-y-10">

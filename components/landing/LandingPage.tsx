@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect } from 'react'
 import Link from 'next/link'
+import { StoragePackCheckoutButton } from './StoragePackCheckoutButton'
 import Image from 'next/image'
 import {
   FileText,
@@ -822,12 +823,12 @@ export function LandingPage({ user: initialUser, initialPlans }: LandingPageProp
                       <span className="text-xs text-[#777064]">/ month</span>
                     </div>
                   </div>
-                  <Link
-                    href={user ? "/checkout?pack=pack_1gb" : "/login?next=%2Fcheckout%3Fpack%3Dpack_1gb"}
-                    className="w-full text-center py-2 text-xs font-semibold text-[#292720] bg-[#FFFCF5] hover:bg-[#F3EFE5] border border-[#D8D0C2] rounded-xl transition-colors"
-                  >
-                    Add 1 GB (₹49)
-                  </Link>
+                  <StoragePackCheckoutButton
+                    packId="pack_1gb"
+                    label="Add 1 GB (₹49)"
+                    isAuthenticated={Boolean(user)}
+                    variant="secondary"
+                  />
                 </div>
 
                 <div className="p-6 rounded-2xl bg-[#FAF5EC] border-2 border-[#9C7D47]/40 flex flex-col justify-between hover:border-[#9C7D47] transition-colors relative shadow-2xs">
@@ -846,12 +847,12 @@ export function LandingPage({ user: initialUser, initialPlans }: LandingPageProp
                       <span className="text-xs text-[#777064]">/ month</span>
                     </div>
                   </div>
-                  <Link
-                    href={user ? "/checkout?pack=pack_5gb" : "/login?next=%2Fcheckout%3Fpack%3Dpack_5gb"}
-                    className="w-full text-center py-2 text-xs font-semibold text-[#FFFCF5] bg-[#9C7D47] hover:bg-[#856837] rounded-xl shadow-2xs transition-colors"
-                  >
-                    Add 5 GB (₹199)
-                  </Link>
+                  <StoragePackCheckoutButton
+                    packId="pack_5gb"
+                    label="Add 5 GB (₹199)"
+                    isAuthenticated={Boolean(user)}
+                    variant="primary"
+                  />
                 </div>
 
                 <div className="p-6 rounded-2xl bg-[#FAF5EC] border border-[#E5DED1] flex flex-col justify-between hover:border-[#9C7D47]/50 transition-colors">
@@ -867,12 +868,12 @@ export function LandingPage({ user: initialUser, initialPlans }: LandingPageProp
                       <span className="text-xs text-[#777064]">/ month</span>
                     </div>
                   </div>
-                  <Link
-                    href={user ? "/checkout?pack=pack_10gb" : "/login?next=%2Fcheckout%3Fpack%3Dpack_10gb"}
-                    className="w-full text-center py-2 text-xs font-semibold text-[#292720] bg-[#FFFCF5] hover:bg-[#F3EFE5] border border-[#D8D0C2] rounded-xl transition-colors"
-                  >
-                    Add 10 GB (₹349)
-                  </Link>
+                  <StoragePackCheckoutButton
+                    packId="pack_10gb"
+                    label="Add 10 GB (₹349)"
+                    isAuthenticated={Boolean(user)}
+                    variant="secondary"
+                  />
                 </div>
               </div>
             </div>

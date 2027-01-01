@@ -11,8 +11,8 @@ import {
 import { MaintenanceBanner } from './MaintenanceBanner'
 
 const SITE_CONFIG_CHANNEL = 'filemind_site_config'
-const BACKGROUND_REFRESH_INTERVAL_MS = 15_000
-const MIN_FOCUS_REFRESH_GAP_MS = 2_500
+const BACKGROUND_REFRESH_INTERVAL_MS = 120_000
+const MIN_FOCUS_REFRESH_GAP_MS = 15_000
 
 interface SiteConfigContextValue {
   config: PublicSiteConfig
@@ -91,10 +91,8 @@ export function SiteConfigProvider({
   useEffect(() => {
     mountedRef.current = true
     const syncRef = syncFromServer
-
-    const timer = setTimeout(() => {
-      void syncRef(true)
-    }, 0)
+    // Skip redundant immediate mount fetch because initialConfig is already SSR-fresh.
+    lastSyncRef.current = Date.now()
 
     const interval = setInterval(() => {
       if (typeof document === 'undefined' || document.visibilityState === 'visible') {
@@ -146,7 +144,6 @@ export function SiteConfigProvider({
 
     return () => {
       mountedRef.current = false
-      clearTimeout(timer)
       clearInterval(interval)
       window.removeEventListener('focus', onFocusOrPageShow)
       window.removeEventListener('pageshow', onFocusOrPageShow)

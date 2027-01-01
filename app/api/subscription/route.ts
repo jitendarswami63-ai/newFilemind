@@ -2,7 +2,6 @@ import { NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import {
   getServerUserEntitlements,
-  getServerUserTier,
   downgradeUserToFree,
   getAuthoritativeBillingContext,
 } from '@/lib/subscription/plan-server'
@@ -41,12 +40,12 @@ export async function GET() {
       return response
     }
 
-    const [tier, entitlements, billingContext, byokMeta] = await Promise.all([
-      getServerUserTier(user),
-      getServerUserEntitlements(user.id, null),
+    const [entitlements, billingContext, byokMeta] = await Promise.all([
+      getServerUserEntitlements(user.id, user.user_metadata),
       getAuthoritativeBillingContext(user.id),
       getUserByokMetadata(user.id),
     ])
+    const tier = entitlements.tier
 
     const response = NextResponse.json({
       success: true,

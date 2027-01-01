@@ -133,35 +133,56 @@ export default async function DashboardPage() {
   let totalEmbeddings = 0
   const searchableDocIds = new Set<string>()
 
-  if (docIds.length > 0) {
-    const [pagesCountRes, chunksCountRes, embedsCountRes, embeddedDocsRes] = await Promise.all([
-      supabase
-        .from('document_pages')
-        .select('id', { count: 'exact', head: true })
-        .in('document_id', docIds),
-      supabase
-        .from('document_chunks')
-        .select('id', { count: 'exact', head: true })
-        .in('document_id', docIds),
-      supabase
-        .from('document_chunks')
-        .select('id', { count: 'exact', head: true })
-        .in('document_id', docIds)
-        .not('embedding', 'is', null),
-      supabase
-        .from('document_chunks')
-        .select('document_id')
-        .in('document_id', docIds)
-        .not('embedding', 'is', null)
-        .limit(5000),
-    ])
+  if (docIds.length > 0 && user) {
+    // Fast path: single Postgres aggregate RPC (Migration 32) returning < 1 KB instead of 5,000 chunk rows
+    let usedRpc = false
+    try {
+      const { data: rpcStats, error: rpcErr } = await getServiceRoleClient().rpc(
+        'get_user_dashboard_stats',
+        { p_user_id: user.id }
+      )
+      if (!rpcErr && rpcStats && typeof rpcStats === 'object') {
+        const s = rpcStats as {
+          page_count?: number
+          total_chunks?: number
+          embedded_chunks?: number
+          searchable_doc_ids?: string[]
+        }
+        totalPageRows = Number(s.page_count ?? 0)
+        totalChunks = Number(s.total_chunks ?? 0)
+        totalEmbeddings = Number(s.embedded_chunks ?? 0)
+        for (const docId of s.searchable_doc_ids || []) {
+          searchableDocIds.add(docId)
+        }
+        usedRpc = true
+      }
+    } catch {}
 
-    totalPageRows = pagesCountRes.count ?? 0
-    totalChunks = chunksCountRes.count ?? 0
-    totalEmbeddings = embedsCountRes.count ?? 0
+    if (!usedRpc) {
+      const [pagesCountRes, chunksCountRes, embeddedDocsRes] = await Promise.all([
+        supabase
+          .from('document_pages')
+          .select('id', { count: 'exact', head: true })
+          .in('document_id', docIds),
+        supabase
+          .from('document_chunks')
+          .select('id', { count: 'exact', head: true })
+          .in('document_id', docIds),
+        supabase
+          .from('document_chunks')
+          .select('document_id', { count: 'exact' })
+          .in('document_id', docIds)
+          .not('embedding', 'is', null)
+          .limit(5000),
+      ])
 
-    for (const row of (embeddedDocsRes.data || []) as Array<{ document_id: string }>) {
-      searchableDocIds.add(row.document_id)
+      totalPageRows = pagesCountRes.count ?? 0
+      totalChunks = chunksCountRes.count ?? 0
+      totalEmbeddings = embeddedDocsRes.count ?? 0
+
+      for (const row of (embeddedDocsRes.data || []) as Array<{ document_id: string }>) {
+        searchableDocIds.add(row.document_id)
+      }
     }
   }
 
