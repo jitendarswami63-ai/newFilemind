@@ -1,6 +1,7 @@
 import 'server-only'
 import { getAdminClient } from './data'
 import { PLAN_CONFIGS, PlanTier } from '@/lib/subscription/plans'
+import { resolveGrantStatus, getRemainingDays } from '@/lib/subscription/grant-status'
 import { logAdminAction } from './audit'
 
 export interface ManualGrantParams {
@@ -224,21 +225,38 @@ export async function listManualGrants(filter: { page?: number; limit?: number; 
 
   try {
     const admin = getAdminClient()
-    let query = admin
+    const nowMs = Date.now()
+    const normalizedFilter = filter.status ? filter.status.trim().toLowerCase() : undefined
+
+    const { data, error } = await admin
       .from('admin_subscription_grants')
-      .select('*', { count: 'exact' })
+      .select('*')
       .order('created_at', { ascending: false })
-      .range(from, to)
 
-    if (filter.status) {
-      query = query.eq('status', filter.status)
-    }
-
-    const { data, error, count } = await query
     if (!error && Array.isArray(data) && data.length > 0) {
-      const total = count || data.length
+      const normalized = data.map((row) => {
+        const effectiveStatus = resolveGrantStatus({
+          status: row.status,
+          expiresAt: row.expires_at,
+          durationDays: row.duration_days,
+          nowMs,
+        })
+        return {
+          ...row,
+          status: effectiveStatus,
+          stored_status: row.status,
+          remaining_days: effectiveStatus === 'active' ? getRemainingDays(row.expires_at, nowMs) : 0,
+        }
+      })
+
+      const filtered = normalizedFilter
+        ? normalized.filter((g) => g.status === normalizedFilter)
+        : normalized
+
+      const total = filtered.length
+      const paginated = filtered.slice(from, to + 1)
       return {
-        grants: data,
+        grants: paginated,
         total,
         page,
         limit,
@@ -270,12 +288,15 @@ export async function listManualGrants(filter: { page?: number; limit?: number; 
         const meta = u.app_metadata || {}
         if (meta.manual_grant) {
           const mg = meta.manual_grant
-          const expiresAt = mg.expires_at ? new Date(mg.expires_at) : null
-          const isExpired = expiresAt ? expiresAt.getTime() < Date.now() : false
           const isRevoked = meta.tier === 'free' && !meta.is_pro
-          const grantStatus = isRevoked ? 'revoked' : isExpired ? 'expired' : 'active'
+          const grantStatus = resolveGrantStatus({
+            status: isRevoked ? 'revoked' : 'active',
+            expiresAt: mg.expires_at ?? null,
+            durationDays: typeof mg.duration_days === 'number' ? mg.duration_days : null,
+            nowMs,
+          })
 
-          if (filter.status && filter.status !== grantStatus) {
+          if (normalizedFilter && normalizedFilter !== grantStatus) {
             continue
           }
 

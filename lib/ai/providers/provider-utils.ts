@@ -43,14 +43,18 @@ export function isNvidiaConfigured(key?: string): boolean {
 
 /**
  * Returns the currently active AI provider from environment settings.
- * Defaults to 'gemini' unless AI_PROVIDER is explicitly set to 'nvidia'.
+ * Implements NVIDIA-first routing whenever NVIDIA_API_KEY is configured,
+ * unless AI_PROVIDER is explicitly pinned to 'gemini'.
  */
 export function getActiveProvider(): LLMProvider {
   const configured = (process.env.AI_PROVIDER || '').trim().toLowerCase()
+  if (configured === 'gemini') {
+    return 'gemini'
+  }
   if (configured === 'nvidia' || configured === 'nvidia-nim' || configured === 'nim') {
     return 'nvidia'
   }
-  return 'gemini'
+  return isNvidiaConfigured() ? 'nvidia' : 'gemini'
 }
 
 export type EmbeddingProvider = 'nvidia' | 'gemini'

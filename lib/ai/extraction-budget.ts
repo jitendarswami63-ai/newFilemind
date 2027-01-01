@@ -4,7 +4,7 @@
  */
 
 export const EXTRACTION_VERCEL_TIMEOUT_MS = 42_000
-export const EXTRACTION_LOCAL_TIMEOUT_MS = 52_000
+export const EXTRACTION_LOCAL_TIMEOUT_MS = 300_000
 export const EXTRACTION_WALL_TIME_CUTOFF_RATIO = 0.72
 
 export const STALE_EXTRACTION_LOCK_MS = 120_000
@@ -28,7 +28,18 @@ export function getPausedCheckpointPageCount(stage?: string | null): number | nu
 }
 
 export function getExtractionTimeoutMs(isVercel: boolean = process.env.VERCEL === '1'): number {
-  return isVercel ? EXTRACTION_VERCEL_TIMEOUT_MS : EXTRACTION_LOCAL_TIMEOUT_MS
+  if (isVercel) {
+    const raw = Number(process.env.EXTRACTION_VERCEL_TIMEOUT_MS)
+    if (Number.isFinite(raw) && raw > 0) {
+      return Math.min(55_000, Math.max(15_000, Math.round(raw)))
+    }
+    return EXTRACTION_VERCEL_TIMEOUT_MS
+  }
+  const rawLocal = Number(process.env.EXTRACTION_LOCAL_TIMEOUT_MS)
+  if (Number.isFinite(rawLocal) && rawLocal > 0) {
+    return Math.min(600_000, Math.max(30_000, Math.round(rawLocal)))
+  }
+  return EXTRACTION_LOCAL_TIMEOUT_MS
 }
 
 export function isExtractionLockExpired(

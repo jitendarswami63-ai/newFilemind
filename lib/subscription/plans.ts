@@ -1,3 +1,5 @@
+import { isExpiryActiveOrLifetime } from './grant-status.ts'
+
 export type PlanTier = 'free' | 'pro' | 'elite'
 
 export interface PlanConfig {
@@ -198,17 +200,14 @@ export function getUserPlanTier(
 
   const manualGrant = appMeta.manual_grant as { tier?: string; expires_at?: string | null } | undefined
   if (manualGrant && typeof manualGrant === 'object') {
-    if (manualGrant.expires_at) {
-      const expires = new Date(manualGrant.expires_at).getTime()
-      if (!Number.isNaN(expires) && expires <= Date.now()) {
-        // Manual grant expired — check if an active non-expired paid subscription remains
-        const paidTier = String(appMeta.paid_tier || '').toLowerCase()
-        const paidRenewal = typeof appMeta.paid_renewal_date === 'string' ? new Date(appMeta.paid_renewal_date).getTime() : NaN
-        if ((paidTier === 'elite' || paidTier === 'pro') && !Number.isNaN(paidRenewal) && paidRenewal > Date.now()) {
-          return paidTier as PlanTier
-        }
-        return 'free'
+    if (!isExpiryActiveOrLifetime(manualGrant.expires_at)) {
+      // Manual grant expired or has invalid expiry — check if an active non-expired paid subscription remains
+      const paidTier = String(appMeta.paid_tier || '').toLowerCase()
+      const paidRenewal = typeof appMeta.paid_renewal_date === 'string' ? appMeta.paid_renewal_date : null
+      if ((paidTier === 'elite' || paidTier === 'pro') && paidRenewal && isExpiryActiveOrLifetime(paidRenewal)) {
+        return paidTier as PlanTier
       }
+      return 'free'
     }
     const mgTier = String(manualGrant.tier || '').toLowerCase()
     if (mgTier === 'elite') return 'elite'
@@ -216,8 +215,7 @@ export function getUserPlanTier(
   }
 
   if (typeof appMeta.plan_renewal_date === 'string' && appMeta.plan_renewal_date.trim()) {
-    const renewal = new Date(appMeta.plan_renewal_date).getTime()
-    if (!Number.isNaN(renewal) && renewal <= Date.now()) {
+    if (!isExpiryActiveOrLifetime(appMeta.plan_renewal_date)) {
       return 'free'
     }
   }
@@ -228,12 +226,29 @@ export function getUserPlanTier(
   return 'free'
 }
 
+export type EntitlementSource =
+  | 'lifetime_grant'
+  | 'timed_grant'
+  | 'recurring_subscription'
+  | 'free'
+
+export function computeUsagePercent(used: number, limit: number): number {
+  const safeUsed = Math.max(0, Number.isFinite(used) ? used : 0)
+  const safeLimit = Number.isFinite(limit) ? limit : 0
+  if (safeLimit <= 0) return 0
+  const pct = (safeUsed / safeLimit) * 100
+  return Math.min(100, Math.round(pct * 100) / 100)
+}
+
 export interface UserEntitlements {
   tier: PlanTier
   plan: PlanConfig
   isPro: boolean
   isElite: boolean
   isPaidPlan: boolean
+  entitlementSource: EntitlementSource
+  isLifetime: boolean
+  grantExpiresAt: string | null
   hasAiFeatures: boolean
   hasPriorityProcessing: boolean
   hasByok: boolean
@@ -272,7 +287,7 @@ export function calculateUserEntitlements(
 
   const usedBytes = Math.max(0, usedStorageBytes)
   const availableStorageBytes = Math.max(0, totalStorageBytes - usedBytes)
-  const usagePercent = totalStorageBytes > 0 ? Math.min(100, Math.round((usedBytes / totalStorageBytes) * 100)) : 0
+  const usagePercent = computeUsagePercent(usedBytes, totalStorageBytes)
 
   const hasByok = Boolean(appMeta.byok_configured || appMeta.byok_gemini_key)
   const effectiveAiEnabled = plan.hasAiFeatures || hasByok
@@ -282,7 +297,41 @@ export function calculateUserEntitlements(
   const usedAiCount = aiUsageMeta.month === currentMonthKey ? Math.max(0, Number(aiUsageMeta.count) || 0) : 0
   const monthlyAiAllowance = plan.monthlyAiAllowance
   const remainingAiCount = hasByok ? 999999 : Math.max(0, monthlyAiAllowance - usedAiCount)
-  const aiUsagePercent = monthlyAiAllowance > 0 ? Math.min(100, Math.round((usedAiCount / monthlyAiAllowance) * 100)) : 0
+  const aiUsagePercent = hasByok ? 0 : computeUsagePercent(usedAiCount, monthlyAiAllowance)
+
+  const manualGrant = appMeta.manual_grant as { tier?: string; expires_at?: string | null } | undefined
+  let entitlementSource: EntitlementSource = 'free'
+  let isLifetime = false
+  let grantExpiresAt: string | null = null
+  let effectiveRenewalDate: string | null =
+    typeof appMeta.plan_renewal_date === 'string' && appMeta.plan_renewal_date.trim()
+      ? appMeta.plan_renewal_date
+      : null
+
+  if (tier !== 'free') {
+    if (manualGrant && typeof manualGrant === 'object' && isExpiryActiveOrLifetime(manualGrant.expires_at)) {
+      const mgTier = String(manualGrant.tier || '').toLowerCase()
+      if (mgTier === tier || !effectiveRenewalDate) {
+        if (manualGrant.expires_at === null || manualGrant.expires_at === undefined || String(manualGrant.expires_at).trim() === '') {
+          entitlementSource = 'lifetime_grant'
+          isLifetime = true
+          grantExpiresAt = null
+          effectiveRenewalDate = null
+        } else {
+          entitlementSource = 'timed_grant'
+          isLifetime = false
+          grantExpiresAt = String(manualGrant.expires_at)
+          effectiveRenewalDate = grantExpiresAt
+        }
+      } else {
+        entitlementSource = 'recurring_subscription'
+      }
+    } else {
+      entitlementSource = 'recurring_subscription'
+    }
+  } else {
+    effectiveRenewalDate = null
+  }
 
   return {
     tier,
@@ -290,6 +339,9 @@ export function calculateUserEntitlements(
     isPro: tier === 'pro' || tier === 'elite',
     isElite: tier === 'elite',
     isPaidPlan: tier === 'pro' || tier === 'elite',
+    entitlementSource,
+    isLifetime,
+    grantExpiresAt,
     hasAiFeatures: effectiveAiEnabled,
     hasPriorityProcessing: plan.hasPriorityProcessing,
     hasByok,
@@ -310,7 +362,7 @@ export function calculateUserEntitlements(
     maxBatchFiles: plan.maxBatchFiles,
     maxFileSizeBytes: plan.maxFileSizeBytes,
     maxFileSizeMB: plan.maxFileSizeMB,
-    renewalDate: typeof appMeta.plan_renewal_date === 'string' ? appMeta.plan_renewal_date : null,
+    renewalDate: effectiveRenewalDate,
     activatedAt: typeof appMeta.plan_activated_at === 'string' ? appMeta.plan_activated_at : null,
   }
 }

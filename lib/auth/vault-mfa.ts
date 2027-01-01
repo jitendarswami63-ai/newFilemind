@@ -3,7 +3,7 @@ import type { SupabaseClient, User } from '@supabase/supabase-js'
 export interface VaultAuthResult {
   authorized: boolean
   status: 200 | 401 | 403
-  code: 'OK' | 'UNAUTHORIZED' | 'MFA_REQUIRED'
+  code: 'OK' | 'UNAUTHORIZED' | 'MFA_REQUIRED' | 'ACCOUNT_SUSPENDED'
   error?: string
   user?: User
   currentLevel?: 'aal1' | 'aal2'
@@ -90,6 +90,19 @@ export async function verifyVaultAccess(
           const claimAal = claims?.aal === 'aal2' ? 'aal2' : 'aal1'
           const effectiveLevel = isVaultLockedCookie ? 'aal1' : claimAal
 
+          if (Boolean((fastUser.app_metadata as Record<string, unknown> | undefined)?.is_suspended)) {
+            return {
+              authorized: false,
+              status: 403,
+              code: 'ACCOUNT_SUSPENDED',
+              error: 'Your account has been suspended by an administrator.',
+              user: fastUser,
+              currentLevel: effectiveLevel,
+              nextLevel: effectiveLevel,
+              mfaEnrolled: false,
+            }
+          }
+
           if (effectiveLevel === 'aal2') {
             return {
               authorized: true,
@@ -173,6 +186,17 @@ export async function verifyVaultAccess(
         }
       }
       user = fetchedUser
+    }
+
+    if (Boolean((user.app_metadata as Record<string, unknown> | undefined)?.is_suspended)) {
+      return {
+        authorized: false,
+        status: 403,
+        code: 'ACCOUNT_SUSPENDED',
+        error: 'Your account has been suspended by an administrator.',
+        user,
+        mfaEnrolled: false,
+      }
     }
 
     // Run MFA assurance level and factors lookup concurrently in parallel

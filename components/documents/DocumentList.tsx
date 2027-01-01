@@ -3,6 +3,7 @@
 import React, { useEffect, useState, useCallback, useRef, useTransition } from 'react'
 import { useRouter, usePathname, useSearchParams } from 'next/navigation'
 import { DocumentCard } from './DocumentCard'
+import { SkeletonDocumentCard } from '@/components/ui/MotionPrimitives'
 import type { DocumentItem, PaginationMeta, FilterStatus } from '@/types'
 import {
   getIndexingCooldownRequirement,
@@ -93,6 +94,28 @@ export function DocumentList() {
   const limit = 12
   const lastExtractionResumeRef = useRef<Record<string, number>>({})
   const extractionResumeCountRef = useRef<Record<string, number>>({})
+  const tabRowRef = useRef<HTMLDivElement>(null)
+  const tabBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({})
+  const [pillStyle, setPillStyle] = useState<{ left: number; width: number; ready: boolean }>({
+    left: 0,
+    width: 0,
+    ready: false,
+  })
+
+  useEffect(() => {
+    const activeEl = tabBtnRefs.current[categoryFilter]
+    if (!activeEl) return
+    const updatePill = () => {
+      setPillStyle({
+        left: activeEl.offsetLeft,
+        width: activeEl.offsetWidth,
+        ready: true,
+      })
+    }
+    updatePill()
+    window.addEventListener('resize', updatePill)
+    return () => window.removeEventListener('resize', updatePill)
+  }, [categoryFilter])
 
   useEffect(() => {
     const handler = setTimeout(() => {
@@ -379,19 +402,37 @@ export function DocumentList() {
 
   return (
     <div className="space-y-4 w-full">
-      {/* Category Tabs */}
-      <div className="flex items-center gap-1.5 overflow-x-auto pb-2 border-b border-[#E5DED1] scrollbar-none">
+      {/* Category Tabs (with gliding active pill) */}
+      <div
+        ref={tabRowRef}
+        className="relative flex items-center gap-1.5 overflow-x-auto pb-2 border-b border-[#E5DED1] scrollbar-none"
+      >
+        {pillStyle.ready && (
+          <span
+            aria-hidden="true"
+            style={{
+              transform: `translate3d(${pillStyle.left}px, 0, 0)`,
+              width: pillStyle.width,
+            }}
+            className="pointer-events-none absolute top-0 left-0 h-[30px] rounded-xl bg-[#292720] shadow-2xs transition-[transform,width] duration-300 ease-[cubic-bezier(0.34,1.56,0.64,1)] will-change-transform"
+          />
+        )}
         {CATEGORY_TABS.map((tab) => {
           const isActive = categoryFilter === tab.key
           return (
             <button
               key={tab.key}
+              ref={(el) => {
+                tabBtnRefs.current[tab.key] = el
+              }}
               type="button"
               onClick={() => handleCategoryFilterChange(tab.key)}
-              className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer whitespace-nowrap ${
+              className={`relative z-10 px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-colors duration-200 cursor-pointer whitespace-nowrap ${
                 isActive
-                  ? 'bg-[#292720] text-[#FFFCF5] shadow-2xs scale-[1.02]'
-                  : 'text-[#777064] hover:text-[#292720] hover:bg-[#F8F4EA] bg-[#FFFCF5] border border-[#E5DED1]'
+                  ? pillStyle.ready
+                    ? 'text-[#FFFCF5]'
+                    : 'bg-[#292720] text-[#FFFCF5] shadow-2xs'
+                  : 'text-[#777064] hover:text-[#292720] bg-[#FFFCF5]/70 hover:bg-[#F8F4EA] border border-[#E5DED1]'
               }`}
             >
               {tab.label}
@@ -501,22 +542,8 @@ export function DocumentList() {
       {loading ? (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 w-full">
           {[1, 2, 3, 4, 5, 6].map((idx) => (
-            <div
-              key={idx}
-              className="h-44 rounded-2xl bg-[#FFFCF5] border border-[#E5DED1] p-5 flex flex-col justify-between relative overflow-hidden shadow-2xs animate-pulse"
-            >
-              <div className="flex justify-between items-start">
-                <div className="h-10 w-10 rounded-xl bg-[#F8F4EA]" />
-                <div className="h-6 w-20 rounded-full bg-[#F8F4EA]" />
-              </div>
-              <div className="space-y-2.5 my-auto">
-                <div className="h-4 w-4/5 rounded-md bg-[#F8F4EA]" />
-                <div className="h-3 w-1/2 rounded-md bg-[#F8F4EA]" />
-              </div>
-              <div className="pt-3 border-t border-[#E5DED1] flex items-center justify-between">
-                <div className="h-3 w-20 rounded bg-[#F8F4EA]" />
-                <div className="h-4 w-4 rounded-full bg-[#F8F4EA]" />
-              </div>
+            <div key={idx} className="h-48">
+              <SkeletonDocumentCard />
             </div>
           ))}
         </div>
@@ -560,7 +587,7 @@ export function DocumentList() {
           )}
         </div>
       ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 w-full">
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 w-full fm-fade-up">
           {documents.map((doc) => (
             <DocumentCard
               key={doc.id}

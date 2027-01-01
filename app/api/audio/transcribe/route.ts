@@ -4,7 +4,7 @@ import { isSameOrigin } from '@/lib/validation/origin'
 import { enforceRateLimit, rateLimitErrorResponse } from '@/lib/security/rate-limit'
 import { getUserByokKey } from '@/lib/security/byok-store'
 import { getServerUserEntitlements } from '@/lib/subscription/plan-server'
-import { reconcileUserAiQuota, reserveUserAiQuota } from '@/lib/ai/telemetry/quota'
+import { checkGlobalMonthlyBudget, reconcileUserAiQuota, reserveUserAiQuota } from '@/lib/ai/telemetry/quota'
 import { createTelemetryRequestId } from '@/lib/ai/telemetry/recorder'
 import {
   transcribeAudio,
@@ -41,6 +41,19 @@ export async function POST(request: NextRequest) {
     const entitlements = await getServerUserEntitlements(user.id, user.user_metadata, false)
     const byokApiKey = await getUserByokKey(user.id)
     const isStrictFreeByok = !entitlements.isPaidPlan && Boolean(byokApiKey)
+
+    if (!byokApiKey) {
+      const budget = await checkGlobalMonthlyBudget()
+      if (!budget.allowed) {
+        return NextResponse.json(
+          {
+            error: 'Voice transcription is temporarily paused because the monthly AI budget limit has been reached.',
+            code: 'MONTHLY_BUDGET_REACHED',
+          },
+          { status: 429 }
+        )
+      }
+    }
 
     const requestId = createTelemetryRequestId()
     const reservation = await reserveUserAiQuota({

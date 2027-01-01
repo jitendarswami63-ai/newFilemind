@@ -33,7 +33,7 @@ export interface DocumentChunk {
 
 const TARGET_CHUNK_CHARS = 3200
 
-const OVERLAP_CHARS = 500
+const OVERLAP_CHARS = 120
 
 const MIN_CHUNK_CHARS = 100
 

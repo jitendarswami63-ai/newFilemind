@@ -110,6 +110,23 @@ export function categorizeDocumentError(
   }
 
   if (
+    msgLower.includes('serverless processing timeout') ||
+    msgLower.includes('container termination') ||
+    msgLower.includes('extraction timeout') ||
+    msgLower.includes('native_extract')
+  ) {
+    return 'Document extraction paused after hitting the execution time limit. Click Retry to resume from saved pages.'
+  }
+
+  if (msgLower.includes('fencing token') || msgLower.includes('checkpoint conflict')) {
+    return 'Processing was interrupted by another worker. Click Retry to resume safely from saved pages.'
+  }
+
+  if (msgLower.includes('timeout') || msgLower.includes('timed out')) {
+    return 'AI analysis timed out. Click to retry.'
+  }
+
+  if (
     msgLower.includes('files api') ||
     msgLower.includes('gemini') ||
     msgLower.includes('503') ||
@@ -129,10 +146,6 @@ export function categorizeDocumentError(
     msgLower.includes('schema')
   ) {
     return 'Could not parse structured content from document.'
-  }
-
-  if (msgLower.includes('timeout') || msgLower.includes('timed out')) {
-    return 'AI analysis timed out. Click to retry.'
   }
 
   return 'Analysis failed. Please try again.'

@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server'
+import { revalidatePath } from 'next/cache'
 import { verifyAdminApi } from '@/lib/admin/auth'
 import { isSameOrigin } from '@/lib/validation/origin'
 import {
@@ -60,6 +61,12 @@ export async function POST(req: Request) {
         draft as CMSData | undefined
       )
       invalidateSiteConfigCache()
+      try {
+        revalidatePath('/')
+        revalidatePath('/dashboard')
+        revalidatePath('/settings')
+        revalidatePath('/about')
+      } catch {}
       const fresh = await getCMSSection('global')
       return NextResponse.json({
         success: true,

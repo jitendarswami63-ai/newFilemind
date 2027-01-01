@@ -6,10 +6,12 @@ import {
   STORAGE_PACKS,
   getUserPlanTier,
   calculateUserEntitlements,
+  computeUsagePercent,
   UserEntitlements,
   PlanUserMetadataContainer,
 } from './plans'
 import { getLivePlanConfigs } from './dynamic-plans'
+import { isExpiryActiveOrLifetime } from './grant-status'
 import {
   hasDuplicateSubscriptionPayment,
   hasDuplicateStoragePackPurchase,
@@ -127,8 +129,8 @@ export async function getServerUserTier(
 
     const activeGrant = grantRes?.data as { tier?: string; expires_at?: string | null; status?: string } | null
     if (activeGrant) {
-      const isExpired = activeGrant.expires_at && new Date(activeGrant.expires_at).getTime() <= Date.now()
-      if (!isExpired) {
+      const isGrantActive = isExpiryActiveOrLifetime(activeGrant.expires_at)
+      if (isGrantActive) {
         const grantTier = String(activeGrant.tier || '').toLowerCase()
         if (grantTier === 'elite' || grantTier === 'pro') {
           resolvedTier = highestTier(resolvedTier, grantTier as PlanTier)
@@ -138,8 +140,8 @@ export async function getServerUserTier(
 
     const dbSub = subRes?.data as { tier?: string; expires_at?: string | null } | null
     if (dbSub) {
-      const isExpired = dbSub.expires_at && new Date(dbSub.expires_at).getTime() <= Date.now()
-      if (!isExpired) {
+      const isSubActive = isExpiryActiveOrLifetime(dbSub.expires_at)
+      if (isSubActive) {
         const dbTier = String(dbSub.tier || '').toLowerCase()
         if (dbTier === 'elite' || dbTier === 'pro') {
           resolvedTier = highestTier(resolvedTier, dbTier as PlanTier)
@@ -241,8 +243,8 @@ export async function getServerUserEntitlements(
     } | null
 
     if (activeGrant) {
-      const isExpired = activeGrant.expires_at && new Date(activeGrant.expires_at).getTime() <= Date.now()
-      if (!isExpired) {
+      const isGrantActive = isExpiryActiveOrLifetime(activeGrant.expires_at)
+      if (isGrantActive) {
         const grantTier = String(activeGrant.tier || '').toLowerCase()
         if (grantTier === 'elite' || grantTier === 'pro') {
           authoritativeTier = highestTier(authoritativeTier, grantTier as PlanTier)
@@ -251,7 +253,11 @@ export async function getServerUserEntitlements(
             expires_at: activeGrant.expires_at || null,
             granted_at: activeGrant.starts_at || null,
           }
-          if (activeGrant.expires_at && !effectiveAppMeta.plan_renewal_date) {
+          // Lifetime manual grant takes precedence over any older recurring renewal date in-memory
+          // (original DB subscription and payment history remain completely untouched).
+          if (!activeGrant.expires_at) {
+            effectiveAppMeta.plan_renewal_date = null
+          } else if (!effectiveAppMeta.plan_renewal_date) {
             effectiveAppMeta.plan_renewal_date = activeGrant.expires_at
           }
         }
@@ -268,8 +274,8 @@ export async function getServerUserEntitlements(
     } | null
 
     if (dbSub) {
-      const isExpired = dbSub.expires_at && new Date(dbSub.expires_at).getTime() <= Date.now()
-      if (!isExpired) {
+      const isSubActive = isExpiryActiveOrLifetime(dbSub.expires_at)
+      if (isSubActive) {
         const dbTier = String(dbSub.tier || '').toLowerCase()
         if (dbTier === 'elite' || dbTier === 'pro') {
           authoritativeTier = highestTier(authoritativeTier, dbTier as PlanTier)
@@ -338,7 +344,8 @@ export async function getServerUserEntitlements(
         ...entitlements,
         monthlyAiAllowance: effectiveAllowance,
         usedAiCount: effectiveUsed,
-        remainingAiCount: Math.max(0, effectiveAllowance - effectiveUsed),
+        remainingAiCount: entitlements.hasByok ? 999999 : Math.max(0, effectiveAllowance - effectiveUsed),
+        aiUsagePercent: entitlements.hasByok ? 0 : computeUsagePercent(effectiveUsed, effectiveAllowance),
       }
     }
   } catch {}

@@ -8,7 +8,7 @@ export async function GET() {
     const config = await getLivePlanConfigs()
     return NextResponse.json(config, {
       headers: {
-        'Cache-Control': 'public, s-maxage=10, stale-while-revalidate=30',
+        'Cache-Control': 'no-store, no-cache, must-revalidate, max-age=0',
       },
     })
   } catch (error: unknown) {

@@ -38,6 +38,7 @@ import { useAudioRecorder } from '@/lib/audio/use-audio-recorder'
 import { useAudioPlayer } from '@/lib/audio/use-audio-player'
 import { VaultMfaUnlockChallenge } from '@/components/auth/VaultMfaUnlockChallenge'
 import { ProBadge } from '@/components/ui/ProBadge'
+import { MagneticButton } from '@/components/ui/MotionPrimitives'
 import { useUserPlan } from '@/lib/subscription/plan'
 import { useUpgradeModal } from '@/components/subscription/UpgradeModalContext'
 import { isFreeTierStorageDocument } from '@/lib/ai/indexing-budget'
@@ -403,6 +404,22 @@ export default function AskAiPage() {
 
   const [messages, setMessages] = useState<AskAIMessage[]>([])
   const [loading, setLoading] = useState(false)
+  const [submitOutcome, setSubmitOutcome] = useState<'idle' | 'success' | 'error'>('idle')
+  const outcomeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  const flashSubmitOutcome = useCallback((outcome: 'success' | 'error') => {
+    if (outcomeTimerRef.current) clearTimeout(outcomeTimerRef.current)
+    setSubmitOutcome(outcome)
+    outcomeTimerRef.current = setTimeout(() => {
+      setSubmitOutcome('idle')
+    }, 1500)
+  }, [])
+
+  useEffect(() => {
+    return () => {
+      if (outcomeTimerRef.current) clearTimeout(outcomeTimerRef.current)
+    }
+  }, [])
   const [error, setError] = useState<string | null>(null)
   const [isVaultLocked, setIsVaultLocked] = useState(false)
   const [showUnlockModal, setShowUnlockModal] = useState(false)
@@ -741,8 +758,10 @@ export default function AskAiPage() {
       const updatedWithAssistant = [...updatedWithUser, assistantMessage]
       setMessages(updatedWithAssistant)
       saveLocalMessages(activeConvId, updatedWithAssistant)
+      flashSubmitOutcome('success')
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : 'An unexpected error occurred. Please try again.')
+      flashSubmitOutcome('error')
     } finally {
       setLoading(false)
       textareaRef.current?.focus()
@@ -898,7 +917,7 @@ export default function AskAiPage() {
           </Button>
         </div>
 
-        <div className="flex-1 overflow-y-auto space-y-1 pr-1 mt-1">
+        <div className="flex-1 overflow-y-auto scroll-smooth space-y-1 pr-1 mt-1">
           {loadingConversations ? (
             <div className="flex flex-col items-center justify-center py-10 text-center text-[#777064]">
               <Loader2 className="h-4 w-4 animate-spin text-[#9C7D47] mb-2" />
@@ -921,12 +940,18 @@ export default function AskAiPage() {
                 <div
                   key={conv.id}
                   onClick={() => handleSelectConversation(conv)}
-                  className={`group relative flex items-center justify-between p-2.5 rounded-xl text-xs cursor-pointer transition-colors ${
+                  className={`group relative flex items-center justify-between p-2.5 rounded-xl text-xs cursor-pointer transition-all duration-200 ease-out ${
                     isSelected
-                      ? 'bg-[#FAF5EC] text-[#292720] font-semibold border-l-2 border-[#9C7D47] shadow-2xs'
-                      : 'text-[#777064] hover:bg-[#F8F4EA] hover:text-[#292720]'
+                      ? 'bg-[#FAF5EC] text-[#292720] font-semibold shadow-2xs'
+                      : 'text-[#777064] hover:bg-[#F8F4EA] hover:text-[#292720] hover:translate-x-0.5'
                   }`}
                 >
+                  <span
+                    aria-hidden="true"
+                    className={`absolute left-0 top-2 bottom-2 w-0.5 rounded-full bg-[#9C7D47] transition-all duration-200 ease-[cubic-bezier(0.34,1.56,0.64,1)] ${
+                      isSelected ? 'opacity-100 scale-y-100' : 'opacity-0 scale-y-0'
+                    }`}
+                  />
                   <div className="flex flex-col min-w-0 pr-6">
                     <span className="truncate leading-snug">{conv.title}</span>
                     <div className="flex items-center gap-1.5 mt-0.5 text-[10px] text-[#777064] font-normal">
@@ -979,7 +1004,9 @@ export default function AskAiPage() {
               <h1 className="text-base sm:text-lg font-bold text-[#292720] tracking-tight flex items-center gap-2 truncate">
                 <span>Ask AI Assistant</span>
                 {isPro ? (
-                  <ProBadge variant="gold-pill" size="xs" label="PRO DUAL-ENGINE" />
+                  <span className="inline-flex transition-all duration-200 ease-out hover:-translate-y-0.5 hover:brightness-105 cursor-default">
+                    <ProBadge variant="gold-pill" size="xs" label="PRO DUAL-ENGINE" />
+                  </span>
                 ) : (
                   <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-[#FAF5EC] border border-[#E5DED1] text-[#9C7D47] uppercase tracking-wider hidden lg:inline-block">
                     Grounded Citations
@@ -1081,10 +1108,10 @@ export default function AskAiPage() {
                   <button
                     key={i}
                     onClick={() => handleSend(promptText)}
-                    className="p-3 rounded-2xl bg-[#FFFCF5] border border-[#E5DED1] hover:border-[#C5A878] hover:bg-[#FAF5EC] text-xs text-[#292720] transition-all shadow-2xs group cursor-pointer flex items-center justify-between gap-2"
+                    className="p-3 rounded-2xl bg-[#FFFCF5] border border-[#E5DED1] hover:border-[#C5A878] hover:bg-[#FAF5EC] hover:-translate-y-0.5 hover:shadow-sm active:scale-[0.98] active:translate-y-0 text-xs text-[#292720] transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] shadow-2xs group cursor-pointer flex items-center justify-between gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#C5A878]"
                   >
                     <span>{promptText}</span>
-                    <ArrowRight className="h-3.5 w-3.5 text-[#DDD5C7] group-hover:text-[#9C7D47] group-hover:translate-x-0.5 transition-all flex-shrink-0" />
+                    <ArrowRight className="h-3.5 w-3.5 text-[#DDD5C7] group-hover:text-[#9C7D47] group-hover:translate-x-1 transition-all duration-200 flex-shrink-0" />
                   </button>
                 ))}
               </div>
@@ -1334,7 +1361,7 @@ export default function AskAiPage() {
           </div>
         )}
 
-        <div className="p-3 rounded-2xl bg-[#FFFCF5] border border-[#E5DED1] shadow-2xs relative flex-shrink-0">
+        <div className="p-3 rounded-2xl bg-[#FFFCF5] border border-[#E5DED1] focus-within:border-[#C5A878] focus-within:ring-2 focus-within:ring-[#C5A878]/15 focus-within:shadow-sm shadow-2xs relative flex-shrink-0 transition-all duration-200">
           <form
             onSubmit={(e) => {
               e.preventDefault()
@@ -1356,7 +1383,7 @@ export default function AskAiPage() {
                 }
                 maxLength={1000}
                 disabled={loading}
-                className="w-full bg-[#F8F4EA] border border-[#E5DED1] rounded-xl p-2.5 text-xs sm:text-sm text-[#292720] placeholder-[#777064]/70 focus:outline-none focus:border-[#9C7D47] focus:ring-1 focus:ring-[#C5A878]/30 resize-none transition-all"
+                className="w-full bg-[#F8F4EA] border border-[#E5DED1] rounded-xl p-2.5 text-xs sm:text-sm text-[#292720] placeholder-[#777064]/70 focus:outline-none focus:border-[#9C7D47] focus:ring-2 focus:ring-[#C5A878]/25 resize-none transition-all duration-200 disabled:opacity-60"
               />
               <div className="absolute right-2.5 bottom-2 text-[10px] text-[#777064] font-mono">
                 {question.length}/1000
@@ -1377,14 +1404,40 @@ export default function AskAiPage() {
                 onClearError={audioRecorder.clearError}
               />
 
-              <Button
+              <MagneticButton
                 type="submit"
                 disabled={loading || !question.trim() || audioRecorder.isRecording || audioRecorder.isTranscribing}
-                className="h-10 sm:h-11 px-4 text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 rounded-xl bg-[#9C7D47] hover:bg-[#856837] text-[#FFFCF5] shadow-xs border border-[#856837] transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed flex-shrink-0"
+                aria-busy={loading}
+                className="group/ask relative overflow-hidden h-10 sm:h-11 px-4 text-xs sm:text-sm font-semibold flex items-center justify-center gap-2 rounded-xl bg-[#8C6D37] hover:bg-[#7A5E2F] text-[#FFFCF5] shadow-xs hover:shadow-md border border-[#7A5E2F] cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed flex-shrink-0 active:scale-[0.98]"
               >
-                {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
-                <span>Ask AI</span>
-              </Button>
+                {loading && (
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-x-0 bottom-0 h-0.5 bg-[#FFFCF5]/75 fm-indeterminate"
+                  />
+                )}
+                {loading ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    <span>Thinking…</span>
+                  </>
+                ) : submitOutcome === 'success' ? (
+                  <>
+                    <Check className="h-4 w-4" />
+                    <span>Sent</span>
+                  </>
+                ) : submitOutcome === 'error' ? (
+                  <>
+                    <AlertCircle className="h-4 w-4" />
+                    <span>Retry</span>
+                  </>
+                ) : (
+                  <>
+                    <Send className="h-4 w-4 transition-transform duration-200 group-hover/ask:translate-x-0.5 group-hover/ask:-translate-y-0.5" />
+                    <span>Ask AI</span>
+                  </>
+                )}
+              </MagneticButton>
             </div>
           </form>
 

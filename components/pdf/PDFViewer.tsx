@@ -5,20 +5,18 @@ import { Loader2, RefreshCw, AlertCircle, Clock, ShieldCheck, Tag, Folder, Maxim
 import { Button } from '@/components/ui/Button'
 import { BiometricUnlockChallenge } from '@/components/auth/BiometricUnlockChallenge'
 import { PdfJsCanvasViewer, type EvidenceQueryParams } from '@/components/pdf/PdfJsCanvasViewer'
+import { DocumentProgressPanel } from '@/components/pdf/DocumentProgressPanel'
+import { HierarchicalSummaryPanel } from '@/components/pdf/HierarchicalSummaryPanel'
+import type { HierarchicalSummaryData } from '@/lib/ai/hierarchical-summary-utils'
 import type { DocumentStatus } from '@/types'
 import { fetchSignedUrlWithCache } from '@/lib/viewer/signed-url-cache'
 import {
-  getIndexingCooldownRequirement,
   isFreeTierStorageDocument,
   isIndexingLockExpired,
-  shouldAutoResumeIndexing,
 } from '@/lib/ai/indexing-budget'
 import {
-  EXTRACTION_AUTO_RESUME_GAP_MS,
   getPausedCheckpointPageCount,
   isExtractionStalledForUi,
-  isPausedCheckpointStage,
-  shouldAutoResumeExtraction,
 } from '@/lib/ai/extraction-budget'
 
 interface PDFViewerProps {
@@ -73,6 +71,7 @@ export function PDFViewer({
   const [reindexing, setReindexing] = useState(false)
   const [reindexMessage, setReindexMessage] = useState<string | null>(null)
   const [isFullscreen, setIsFullscreen] = useState(false)
+  const [jumpPage, setJumpPage] = useState<number | null>(null)
   const containerRef = useRef<HTMLDivElement>(null)
 
   const toggleFullscreen = () => {
@@ -195,9 +194,6 @@ export function PDFViewer({
     }
 
     let cancelled = false
-    let lastResumeTriggerAt = 0
-    let autoResumeCount = 0
-    let lastEmbedResumeAt = 0
 
     const pollOnce = async () => {
       try {
@@ -230,46 +226,14 @@ export function PDFViewer({
           })
         )
 
-        const maxAutoResumes = isPausedCheckpointStage(data.processing_stage) ? 15 : 4
-        const shouldAutoResume = shouldAutoResumeExtraction({
-          status: data.status,
-          processingStage: data.processing_stage,
-          processingAttempts: data.processing_attempts,
-          processingLockedAt: data.processing_locked_at,
-          createdAt: data.created_at,
-          updatedAt: data.updated_at,
-          nowMs,
-        })
-
-        if (shouldAutoResume && autoResumeCount < maxAutoResumes && nowMs - lastResumeTriggerAt > EXTRACTION_AUTO_RESUME_GAP_MS) {
-          lastResumeTriggerAt = nowMs
-          autoResumeCount++
-          fetch('/api/documents/process-queue', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ documentId }),
-          }).catch(() => {})
-        }
-
-        if (data.status === 'completed' && !isFreeTierStorageDocument({ tags: data.tags, extractedData: data.extracted_data }) && (data.embedding_status === 'pending' || data.embedding_status === 'processing')) {
+        // Reader polling is strictly read-only: never auto-trigger reindexing or paid AI calls
+        // from an open browser tab. Users initiate resume/retry explicitly via UI buttons.
+        if (
+          data.status === 'completed' &&
+          !isFreeTierStorageDocument({ tags: data.tags, extractedData: data.extracted_data }) &&
+          (data.embedding_status === 'pending' || data.embedding_status === 'processing')
+        ) {
           setIsEmbeddingStaleLock(isIndexingLockExpired(data.embedding_locked_at, nowMs))
-          const { requiredGapMs } = getIndexingCooldownRequirement(data.embedding_error)
-          if (
-            shouldAutoResumeIndexing({
-              status: data.status,
-              embeddingStatus: data.embedding_status,
-              embeddingLockedAt: data.embedding_locked_at,
-              embeddingError: data.embedding_error,
-              updatedAt: data.updated_at,
-              tags: data.tags,
-              extractedData: data.extracted_data,
-              nowMs,
-            }) &&
-            nowMs - lastEmbedResumeAt >= requiredGapMs
-          ) {
-            lastEmbedResumeAt = nowMs
-            fetch(`/api/documents/${documentId}/reindex?resume=true`, { method: 'POST' }).catch(() => {})
-          }
         } else {
           setIsEmbeddingStaleLock(false)
         }
@@ -595,12 +559,14 @@ export function PDFViewer({
         </div>
       </div>
 
-      {typeof extractedDataState?.summary === 'string' && extractedDataState.summary.trim() && (
-        <div className="px-5 py-3 bg-[#FAF5EC] border-b border-[#E5DED1] flex items-start gap-2.5 text-xs text-[#777064]">
-          <span className="font-semibold text-[#292720] whitespace-nowrap">AI Summary:</span>
-          <span className="line-clamp-2 leading-relaxed">{extractedDataState.summary}</span>
-        </div>
-      )}
+      <HierarchicalSummaryPanel
+        documentId={documentId}
+        legacySummary={typeof extractedDataState?.summary === 'string' ? extractedDataState.summary : null}
+        initialHierarchical={
+          (extractedDataState?.hierarchical_summary as HierarchicalSummaryData | undefined) ?? null
+        }
+        onJumpToPage={(page) => setJumpPage(page)}
+      />
 
       {isFreeTierStorage && (
         <div className="px-5 py-2.5 bg-[#FAF5EC] border-b border-[#E5DED1] flex flex-wrap items-center justify-between gap-3 text-xs text-[#777064]">
@@ -610,61 +576,21 @@ export function PDFViewer({
         </div>
       )}
 
-      {!isFreeTierStorage && status === 'completed' && (embeddingStatus === 'pending' || embeddingStatus === 'processing') && (
-        <div className="px-5 py-2.5 bg-[#FAF5EC] border-b border-[#E5DED1] flex flex-wrap items-center justify-between gap-3 text-xs text-[#856837]">
-          <div className="flex items-center gap-2">
-            <Loader2 className="h-3.5 w-3.5 animate-spin text-[#9C7D47] shrink-0" />
-            <span>
-              {embeddingProgressNote || 'Generating semantic vector embeddings in fast background waves. Keyword Search and Ask AI are already available.'}
-            </span>
-          </div>
-          {(isEmbeddingStaleLock || embeddingStatus === 'pending' || reindexMessage) && (
-            <div className="flex items-center gap-2">
-              {(isEmbeddingStaleLock || embeddingStatus === 'pending') && (
-                <Button
-                  onClick={handleReindex}
-                  disabled={reindexing}
-                  size="sm"
-                  variant="secondary"
-                  className="h-7 text-xs gap-1.5 border-[#E5DED1] text-[#856837] hover:bg-[#F3EFE5] rounded-lg bg-[#FFFCF5]"
-                >
-                  {reindexing ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
-                  <span>Resume Now</span>
-                </Button>
-              )}
-              {reindexMessage && <span className="text-[11px] text-[#856837]">{reindexMessage}</span>}
-            </div>
-          )}
-        </div>
-      )}
-
-      {!isFreeTierStorage && status === 'completed' && embeddingStatus === 'failed' && (
-        <div className="px-5 py-2.5 bg-[#FEF8EC] border-b border-[#FDE68A] flex flex-wrap items-center justify-between gap-3 text-xs text-[#B45309]">
-          <div className="flex items-center gap-2">
-            <AlertCircle className="h-4 w-4 text-[#B45309] shrink-0" />
-            <span>Document text is extracted and available for keyword Search &amp; Ask AI. Semantic vector indexing hit an API quota limit.</span>
-          </div>
-          <div className="flex items-center gap-2">
-            <Button
-              onClick={handleReindex}
-              disabled={reindexing}
-              size="sm"
-              variant="secondary"
-              className="h-7 text-xs gap-1.5 border-[#FDE68A] text-[#B45309] hover:bg-[#FEF8EC] rounded-lg bg-[#FFFCF5]"
-            >
-              {reindexing ? <Loader2 className="h-3 w-3 animate-spin" /> : <RefreshCw className="h-3 w-3" />}
-              <span>Retry Indexing</span>
-            </Button>
-            {reindexMessage && <span className="text-[11px] text-[#B45309]">{reindexMessage}</span>}
-          </div>
-        </div>
+      {!isFreeTierStorage && status === 'completed' && (
+        <DocumentProgressPanel
+          documentId={documentId}
+          isActive={embeddingStatus === 'pending' || embeddingStatus === 'processing'}
+          onResume={handleReindex}
+          resuming={reindexing}
+          resumeMessage={reindexMessage}
+        />
       )}
 
       <div className="w-full bg-[#F3EFE5]">
         <PdfJsCanvasViewer
           documentId={documentId}
           pdfUrl={signedUrl}
-          initialPage={initialPage || 1}
+          initialPage={jumpPage || initialPage || 1}
           evidenceParams={evidenceParams}
           isFullscreen={isFullscreen}
         />

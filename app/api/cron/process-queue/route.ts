@@ -9,6 +9,7 @@ import {
 } from '@/lib/ai/indexing-budget'
 import { processUniversalFile } from '@/lib/files/processing-engine'
 import { getUserByokKey } from '@/lib/security/byok-store'
+import { checkGlobalMonthlyBudget } from '@/lib/ai/telemetry/quota'
 
 export const maxDuration = 60
 export const dynamic = 'force-dynamic'
@@ -138,6 +139,20 @@ async function handleCronWorker(request: Request) {
       if (targetDoc?.id) {
         const waveStartTime = Date.now()
         const ownerByok = await getUserByokKey(targetDoc.user_id)
+
+        if (!ownerByok) {
+          const budget = await checkGlobalMonthlyBudget()
+          if (!budget.allowed) {
+            console.warn('[CronWorker] Skipping embedding resume: monthly AI budget reached.')
+            return NextResponse.json({
+              success: true,
+              budgetPaused: true,
+              processedCount: results.length,
+              totalDurationMs: Date.now() - startTime,
+              results,
+            })
+          }
+        }
 
         const remainingBudgetMs = Math.max(10_000, 45_000 - (Date.now() - startTime))
         const indexed = await indexDocument(targetDoc.id, ownerByok, {

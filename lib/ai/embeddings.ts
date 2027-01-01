@@ -10,6 +10,12 @@ import {
 } from './telemetry/recorder.ts'
 import { getTelemetryAdminClient, isMissingMigrationError } from './telemetry/supabase-admin.ts'
 import {
+  MonthlyBudgetExceededError,
+  calculateActualCostInr,
+  estimateMaxRequestCostInr,
+  reserveMonthlySpending,
+} from './telemetry/spending-controller.ts'
+import {
   classifyProviderError,
   extractGeminiUsageMetadata,
   extractNvidiaUsageMetadata,
@@ -439,6 +445,31 @@ async function callEmbedWithRetry(
         })
       }
 
+      const estSingleEmbTokens = Math.ceil(formattedText.length / 2.2) + 24
+      const singleBudget = await reserveMonthlySpending({
+        reservationId: `${requestId}:emb:${attemptNumber}`,
+        provider: 'gemini',
+        model: modelName,
+        operation: feature,
+        estimatedInr: estimateMaxRequestCostInr({
+          provider: 'gemini',
+          model: modelName,
+          embeddingTokens: estSingleEmbTokens,
+        }),
+        isByok,
+        userId: telemetry?.userId,
+        documentId: telemetry?.documentId,
+      })
+
+      if (!singleBudget.allowed) {
+        throw new MonthlyBudgetExceededError({
+          spentInr: singleBudget.confirmedInr,
+          reservedInr: singleBudget.reservedInr,
+          limitInr: singleBudget.limitInr,
+          estimatedInr: singleBudget.estimatedInr,
+        })
+      }
+
       try {
         const response = await client.models.embedContent({
           model: modelName,
@@ -450,6 +481,13 @@ async function callEmbedWithRetry(
 
         const durationMs = Date.now() - startedAt
         const usage = extractGeminiUsageMetadata(response, { operationType: 'embedding' })
+        await singleBudget.reconcile(
+          calculateActualCostInr({
+            provider: 'gemini',
+            model: modelName,
+            embeddingTokens: usage.embeddingTokens ?? usage.totalTokens ?? estSingleEmbTokens,
+          })
+        )
         const values =
           response.embeddings?.[0]?.values ??
           (response as unknown as { embedding?: { values?: number[] } }).embedding?.values
@@ -530,6 +568,8 @@ async function callEmbedWithRetry(
 
         return validated
       } catch (err: unknown) {
+        await singleBudget.release()
+        if (err instanceof MonthlyBudgetExceededError) throw err
         lastError = err
         const durationMs = Date.now() - startedAt
         const classified = classifyProviderError(err)
@@ -1101,6 +1141,31 @@ async function callEmbedBatchWithRetry(
         isByok,
       })
 
+      const estBatchEmbTokens = formattedTexts.reduce((s, t) => s + Math.ceil(t.length / 2.2) + 24, 0)
+      const batchBudget = await reserveMonthlySpending({
+        reservationId: `${requestId}:batchemb:${attemptNumber}`,
+        provider: 'gemini',
+        model: modelName,
+        operation: feature,
+        estimatedInr: estimateMaxRequestCostInr({
+          provider: 'gemini',
+          model: modelName,
+          embeddingTokens: estBatchEmbTokens,
+        }),
+        isByok,
+        userId: telemetry?.userId,
+        documentId: telemetry?.documentId,
+      })
+
+      if (!batchBudget.allowed) {
+        throw new MonthlyBudgetExceededError({
+          spentInr: batchBudget.confirmedInr,
+          reservedInr: batchBudget.reservedInr,
+          limitInr: batchBudget.limitInr,
+          estimatedInr: batchBudget.estimatedInr,
+        })
+      }
+
       try {
         const apiKey = (apiKeyOverride?.trim() || process.env.GEMINI_API_KEY?.trim() || '')
         if (!apiKey) {
@@ -1142,6 +1207,13 @@ async function callEmbedBatchWithRetry(
 
         const durationMs = Date.now() - startedAt
         const usage = extractGeminiUsageMetadata(response, { operationType: 'embedding' })
+        await batchBudget.reconcile(
+          calculateActualCostInr({
+            provider: 'gemini',
+            model: modelName,
+            embeddingTokens: usage.embeddingTokens ?? usage.totalTokens ?? estBatchEmbTokens,
+          })
+        )
 
         const embeddingsList = response.embeddings
         if (!Array.isArray(embeddingsList) || embeddingsList.length !== formattedTexts.length) {
@@ -1184,6 +1256,8 @@ async function callEmbedBatchWithRetry(
 
         return validatedVectors
       } catch (err: unknown) {
+        await batchBudget.release()
+        if (err instanceof MonthlyBudgetExceededError) throw err
         lastError = err
         const durationMs = Date.now() - startedAt
         const classified = classifyProviderError(err)
