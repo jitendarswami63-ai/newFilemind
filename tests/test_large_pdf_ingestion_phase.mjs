@@ -221,9 +221,11 @@ test('[Static] index-document preserves model-scoped content hashing and uses to
   assert.match(src, /saveEmbeddedChunkWave/)
 })
 
-test('[Static] vercel.json cron absence is documented as remaining infra blocker', () => {
-  const hasVercelJson = fs.existsSync(path.join(process.cwd(), 'vercel.json'))
-  assert.equal(hasVercelJson, false)
+test('[Static] vercel.json declares cron schedule for /api/cron/process-queue', () => {
+  const cfgPath = path.join(process.cwd(), 'vercel.json')
+  assert.equal(fs.existsSync(cfgPath), true)
+  const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'))
+  assert.ok(Array.isArray(cfg.crons) && cfg.crons.some((c) => c.path === '/api/cron/process-queue'))
 })
 
 console.log(`Results: ${passed} passed, ${failed} failed`)

@@ -7,6 +7,12 @@ import {
   startAiAttempt,
 } from '../ai/telemetry/recorder.ts'
 import {
+  MonthlyBudgetExceededError,
+  calculateDeepgramActualCostInr,
+  estimateMaxRequestCostInr,
+  reserveMonthlySpending,
+} from '../ai/telemetry/spending-controller.ts'
+import {
   classifyProviderError,
   extractDeepgramSttUsage,
   extractDeepgramTtsUsage,
@@ -111,6 +117,31 @@ export async function transcribeAudio(
     isByok: Boolean(telemetry?.isByok),
   })
 
+  // Conservative audio duration estimate (~16 KB/sec) before provider returns exact metadata.duration
+  const estAudioSeconds = Math.max(10, Math.ceil(audioBuffer.length / 16_000))
+  const sdkBudget = await reserveMonthlySpending({
+    reservationId: `${requestId}:dg_stt:sdk`,
+    provider: 'deepgram',
+    model,
+    operation: feature,
+    estimatedInr: estimateMaxRequestCostInr({
+      provider: 'deepgram',
+      model,
+      audioSeconds: estAudioSeconds,
+    }),
+    isByok: Boolean(telemetry?.isByok),
+    userId: telemetry?.userId,
+    documentId: telemetry?.documentId,
+  })
+  if (!sdkBudget.allowed) {
+    throw new MonthlyBudgetExceededError({
+      spentInr: sdkBudget.confirmedInr,
+      reservedInr: sdkBudget.reservedInr,
+      limitInr: sdkBudget.limitInr,
+      estimatedInr: sdkBudget.estimatedInr,
+    })
+  }
+
   try {
     const deepgram = new DeepgramClient({ apiKey })
 
@@ -149,6 +180,11 @@ export async function transcribeAudio(
 
     const sttMetaPayload = payload.metadata ? payload : payload.data
     const usage = extractDeepgramSttUsage(sttMetaPayload)
+    await sdkBudget.reconcile(
+      calculateDeepgramActualCostInr({
+        audioSeconds: usage.audioSeconds ?? estAudioSeconds,
+      })
+    )
     const outcome = await recordAiAttempt({
       requestId,
       attemptNumber: 1,
@@ -213,6 +249,8 @@ export async function transcribeAudio(
       '[Deepgram] SDK transcribeFile fallback to REST API:',
       sdkError instanceof Error ? sdkError.message : sdkError
     )
+    await sdkBudget.release()
+    if (sdkError instanceof MonthlyBudgetExceededError) throw sdkError
 
     const restStart = Date.now()
     await startAiAttempt({
@@ -240,6 +278,29 @@ export async function transcribeAudio(
       params.set('language', options.language)
     }
 
+    const sttBudget = await reserveMonthlySpending({
+      reservationId: `${requestId}:dg_stt:rest`,
+      provider: 'deepgram',
+      model,
+      operation: feature,
+      estimatedInr: estimateMaxRequestCostInr({
+        provider: 'deepgram',
+        model,
+        audioSeconds: estAudioSeconds,
+      }),
+      isByok: Boolean(telemetry?.isByok),
+      userId: telemetry?.userId,
+      documentId: telemetry?.documentId,
+    })
+    if (!sttBudget.allowed) {
+      throw new MonthlyBudgetExceededError({
+        spentInr: sttBudget.confirmedInr,
+        reservedInr: sttBudget.reservedInr,
+        limitInr: sttBudget.limitInr,
+        estimatedInr: sttBudget.estimatedInr,
+      })
+    }
+
     try {
       const restResponse = await fetch(`https://api.deepgram.com/v1/listen?${params.toString()}`, {
         method: 'POST',
@@ -253,6 +314,7 @@ export async function transcribeAudio(
       const restDuration = Date.now() - restStart
 
       if (!restResponse.ok) {
+        await sttBudget.release()
         const errorText = await restResponse.text().catch(() => '')
         const err = new Error(
           `Deepgram STT API responded with HTTP ${restResponse.status}: ${
@@ -286,6 +348,11 @@ export async function transcribeAudio(
 
       const restData = await restResponse.json()
       const restUsage = extractDeepgramSttUsage(restData)
+      await sttBudget.reconcile(
+        calculateDeepgramActualCostInr({
+          audioSeconds: restUsage.audioSeconds ?? estAudioSeconds,
+        })
+      )
       const outcome = await recordAiAttempt({
         requestId,
         attemptNumber: 2,
@@ -321,6 +388,7 @@ export async function transcribeAudio(
         wordsCount,
       }
     } catch (restErr) {
+      await sttBudget.release()
       if (!(restErr instanceof Error && restErr.message.includes('Deepgram STT API responded with HTTP'))) {
         const classified = classifyProviderError(restErr)
         await recordAiAttempt({
@@ -460,21 +528,80 @@ async function synthesizeSingleChunk(
       model: voice,
     })
 
-    const restResponse = await fetch(`https://api.deepgram.com/v1/speak?${params.toString()}`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Token ${apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ text: textChunk }),
+    const ttsBudget = await reserveMonthlySpending({
+      reservationId: `${requestId}:dg_tts:rest`,
+      provider: 'deepgram',
+      model: voice,
+      operation: feature,
+      estimatedInr: estimateMaxRequestCostInr({
+        provider: 'deepgram',
+        model: voice,
+        ttsCharacters: textChunk.length,
+      }),
+      isByok: Boolean(telemetry?.isByok),
+      userId: telemetry?.userId,
+      documentId: telemetry?.documentId,
     })
+    if (!ttsBudget.allowed) {
+      throw new MonthlyBudgetExceededError({
+        spentInr: ttsBudget.confirmedInr,
+        reservedInr: ttsBudget.reservedInr,
+        limitInr: ttsBudget.limitInr,
+        estimatedInr: ttsBudget.estimatedInr,
+      })
+    }
 
-    const restDuration = Date.now() - restStart
+    try {
+      const restResponse = await fetch(`https://api.deepgram.com/v1/speak?${params.toString()}`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Token ${apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ text: textChunk }),
+      })
 
-    if (!restResponse.ok) {
-      const errorText = await restResponse.text().catch(() => '')
-      const classifiedRest = classifyProviderError({ status: restResponse.status, message: errorText })
-      await recordAiAttempt({
+      const restDuration = Date.now() - restStart
+
+      if (!restResponse.ok) {
+        await ttsBudget.release()
+        const errorText = await restResponse.text().catch(() => '')
+        const classifiedRest = classifyProviderError({ status: restResponse.status, message: errorText })
+        await recordAiAttempt({
+          requestId,
+          attemptNumber: 2,
+          userId: telemetry?.userId,
+          documentId: telemetry?.documentId,
+          billingTier: telemetry?.billingTier,
+          provider: 'deepgram',
+          requestedModel: voice,
+          actualModel: voice,
+          feature,
+          operationType: 'text_to_speech_rest',
+          triggerSource,
+          isFallback: true,
+          isByok: Boolean(telemetry?.isByok),
+          requestStatus: 'failed',
+          usage: null,
+          durationMs: restDuration,
+          httpStatus: restResponse.status,
+          errorCode: classifiedRest.errorCode,
+          errorSummary: classifiedRest.errorSummary,
+        })
+        throw new Error(
+          `Deepgram TTS API responded with HTTP ${restResponse.status}: ${
+            errorText || restResponse.statusText
+          }`
+        )
+      }
+
+      const arrayBuf = await restResponse.arrayBuffer()
+      await ttsBudget.reconcile(
+        calculateDeepgramActualCostInr({
+          ttsCharacters: usage.ttsCharacters ?? textChunk.length,
+        })
+      )
+      const outcome = await recordAiAttempt({
         requestId,
         attemptNumber: 2,
         userId: telemetry?.userId,
@@ -488,43 +615,18 @@ async function synthesizeSingleChunk(
         triggerSource,
         isFallback: true,
         isByok: Boolean(telemetry?.isByok),
-        requestStatus: 'failed',
-        usage: null,
+        requestStatus: 'completed',
+        usage,
         durationMs: restDuration,
-        httpStatus: restResponse.status,
-        errorCode: classifiedRest.errorCode,
-        errorSummary: classifiedRest.errorSummary,
       })
-      throw new Error(
-        `Deepgram TTS API responded with HTTP ${restResponse.status}: ${
-          errorText || restResponse.statusText
-        }`
-      )
+      if (telemetry?._totals) {
+        telemetry._totals.costUsd += outcome.estimatedCostUsd ?? 0
+      }
+      return Buffer.from(arrayBuf)
+    } catch (ttsErr) {
+      await ttsBudget.release()
+      throw ttsErr
     }
-
-    const arrayBuf = await restResponse.arrayBuffer()
-    const outcome = await recordAiAttempt({
-      requestId,
-      attemptNumber: 2,
-      userId: telemetry?.userId,
-      documentId: telemetry?.documentId,
-      billingTier: telemetry?.billingTier,
-      provider: 'deepgram',
-      requestedModel: voice,
-      actualModel: voice,
-      feature,
-      operationType: 'text_to_speech_rest',
-      triggerSource,
-      isFallback: true,
-      isByok: Boolean(telemetry?.isByok),
-      requestStatus: 'completed',
-      usage,
-      durationMs: restDuration,
-    })
-    if (telemetry?._totals) {
-      telemetry._totals.costUsd += outcome.estimatedCostUsd ?? 0
-    }
-    return Buffer.from(arrayBuf)
   }
 }
 

@@ -78,7 +78,13 @@ const createOrderSrc = fs.readFileSync('app/api/create-order/route.ts', 'utf8')
 const verifyPaymentSrc = fs.readFileSync('app/api/verify-payment/route.ts', 'utf8')
 assert.ok(createOrderSrc.includes('isSameOrigin'), 'create-order must enforce same-origin CSRF check')
 assert.ok(!createOrderSrc.includes('body.amount > 1000'), 'create-order must not accept arbitrary client price overrides')
-assert.ok(verifyPaymentSrc.includes('expectedAmountPaise'), 'verify-payment must validate paid amount against authoritative pricing')
+const verifyCoreSrc = fs.existsSync('lib/payments/verify-payment-core.ts')
+  ? fs.readFileSync('lib/payments/verify-payment-core.ts', 'utf8')
+  : ''
+assert.ok(
+  verifyPaymentSrc.includes('expectedAmountPaise') || verifyCoreSrc.includes('expectedAmountPaise'),
+  'verify-payment must validate paid amount against authoritative pricing'
+)
 assert.ok(fs.existsSync('components/checkout/RazorpayCheckoutButton.tsx'), 'RazorpayCheckoutButton must exist')
 assert.ok(fs.existsSync('app/checkout/page.tsx'), 'Checkout page must exist')
 console.log('PASS: All Razorpay routes, security guards, and components verified')

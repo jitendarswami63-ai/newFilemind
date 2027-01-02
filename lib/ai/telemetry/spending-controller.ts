@@ -97,7 +97,28 @@ export function estimateMaxRequestCostInr(params: {
     usd += (inTok / 1_000_000) * 0.1 + (outTok / 1_000_000) * 0.4
   }
 
+  // Deepgram native billing units: audio seconds (STT nova-3 ~$0.0043/min) & TTS chars (aura ~$0.015/1K chars)
+  if (p === 'deepgram') {
+    const audioSec = Math.max(0, params.audioSeconds ?? 0)
+    const ttsChars = Math.max(0, params.ttsCharacters ?? 0)
+    if (audioSec > 0) usd += (audioSec / 60) * 0.0043
+    if (ttsChars > 0) usd += (ttsChars / 1000) * 0.015
+    if (audioSec === 0 && ttsChars === 0 && usd === 0) usd += 0.0043 // conservative 1-min floor
+  }
+
   return Number((usd * fx * RESERVATION_SAFETY_MULTIPLIER).toFixed(6))
+}
+
+export function calculateDeepgramActualCostInr(params: {
+  audioSeconds?: number | null
+  ttsCharacters?: number | null
+  fxRate?: number
+}): number {
+  const fx = params.fxRate ?? getUsdToInrRate()
+  const audioSec = Math.max(0, params.audioSeconds ?? 0)
+  const ttsChars = Math.max(0, params.ttsCharacters ?? 0)
+  const usd = (audioSec / 60) * 0.0043 + (ttsChars / 1000) * 0.015
+  return Number((usd * fx).toFixed(6))
 }
 
 export function calculateActualCostInr(params: {
